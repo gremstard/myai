@@ -46,8 +46,7 @@ jobs:
           sleep 2
           docker exec -d -u me -e HOME=/home/me -e DISPLAY=:0 -w /home/me pc xterm -geometry 80x24+0+0 -e bash -c 'read -r x; echo "$x" > /tmp/typed; sleep 600'
           sleep 2
-          docker cp scripts/ci-screen.mjs pc:/tmp/ci-screen.mjs
-          docker exec -u me -e HOME=/home/me -w /home/me pc node /tmp/ci-screen.mjs
+          docker exec -u me -e HOME=/home/me -w /home/me pc node myai/scripts/ci-screen.mjs
           docker exec pc grep -x 'hello pc' /tmp/typed
           sleep 1
           if docker exec pc pgrep x11vnc; then echo "x11vnc was left running"; exit 1; fi

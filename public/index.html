@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>MyAI</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<form id="login" hidden>
+  <img src="/icon.svg" alt="" width="48" height="48">
+  <h1>MyAI</h1>
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password" required>
+  <button class="primary">Sign in</button>
+  <p id="login-error" role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <aside id="side">
+    <header><img src="/icon.svg" alt="" width="24" height="24"><strong>MyAI</strong><button id="close-side" class="icon phone" aria-label="Close menu">✕</button></header>
+    <nav id="tabs" aria-label="Sections">
+      <button data-tab="chat">Chats</button>
+      <button data-tab="files" data-user>Files</button>
+      <button data-tab="terminal" data-user>Terminal</button>
+      <button data-tab="system" data-user>System</button>
+    </nav>
+    <button id="new-chat" class="primary" data-user>New chat</button>
+    <ul id="chats" aria-label="Chats"></ul>
+    <footer><span id="who"></span><button id="logout">Sign out</button></footer>
+  </aside>
+
+  <main>
+    <p id="offline" role="status" hidden>Connection lost. Reconnecting…</p>
+
+    <section id="tab-chat" hidden>
+      <header class="bar">
+        <button class="icon phone menu" aria-label="Open menu">☰</button>
+        <button id="chat-title" title="Rename"></button>
+        <span id="chat-status"></span>
+        <span class="grow"></span>
+        <button id="chat-delete" data-user>Delete</button>
+      </header>
+      <div id="log" tabindex="-1"></div>
+      <form id="composer">
+        <div id="attached"></div>
+        <textarea id="text" rows="1" aria-label="Message"></textarea>
+        <div class="row">
+          <button type="button" id="attach" data-user>Attach</button>
+          <input type="file" id="attach-input" multiple hidden>
+          <span id="local-options">
+            <select id="mode" aria-label="Permissions">
+              <option value="default">Ask before acting</option>
+              <option value="acceptEdits">Edit files freely</option>
+              <option value="plan">Plan only</option>
+              <option value="bypassPermissions">Full access, never ask</option>
+            </select>
+            <select id="model" aria-label="Model">
+              <option value="">Default model</option>
+              <option value="opus">Opus</option>
+              <option value="sonnet">Sonnet</option>
+              <option value="haiku">Haiku</option>
+            </select>
+            <button type="button" id="folder" title="Folder Claude works in"></button>
+          </span>
+          <span class="grow"></span>
+          <button type="button" id="stop" hidden>Stop</button>
+          <button class="primary" id="send">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="tab-files" hidden>
+      <header class="bar">
+        <button class="icon phone menu" aria-label="Open menu">☰</button>
+        <button id="file-up">Up</button>
+        <input id="file-path" aria-label="Folder path" spellcheck="false" autocapitalize="off">
+        <button id="file-upload">Upload</button><input type="file" id="file-input" multiple hidden>
+        <button id="file-new">New file</button>
+        <button id="file-mkdir">New folder</button>
+        <label class="check"><input type="checkbox" id="file-hidden"> Hidden</label>
+      </header>
+      <div id="file-list"></div>
+      <div id="editor" hidden>
+        <header class="bar"><button id="edit-close">Back</button><span id="edit-name"></span><span class="grow"></span><button id="edit-download">Download</button><button id="edit-save" class="primary">Save</button></header>
+        <textarea id="edit-text" spellcheck="false" autocapitalize="off" aria-label="File contents"></textarea>
+        <div id="preview"></div>
+      </div>
+    </section>
+
+    <section id="tab-terminal" hidden>
+      <header class="bar">
+        <button class="icon phone menu" aria-label="Open menu">☰</button>
+        <div id="term-tabs"></div>
+        <button id="term-new">New terminal</button>
+        <span class="grow"></span>
+        <span id="term-keys"><button data-key="esc">Esc</button><button data-key="tab">Tab</button><button data-key="ctrlc">Ctrl+C</button><button data-key="up">↑</button><button data-key="down">↓</button></span>
+        <button id="term-close">Close</button>
+      </header>
+      <div id="term"></div>
+    </section>
+
+    <section id="tab-system" hidden>
+      <header class="bar"><button class="icon phone menu" aria-label="Open menu">☰</button><strong id="sys-host"></strong></header>
+      <div id="system"></div>
+    </section>
+  </main>
+</div>
+
+<dialog id="dialog"><form method="dialog"><h2></h2><p></p><input><div class="choices"></div><div class="row"><span class="grow"></span><button value="" formnovalidate>Cancel</button><button value="ok" class="primary">OK</button></div></form></dialog>
+<div id="toast" role="alert" hidden></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

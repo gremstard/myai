@@ -1,0 +1,303 @@
+import { execFile } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { readFile, stat, statfs } from 'node:fs/promises';
+import os from 'node:os';
+import { dirname, extname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Auth } from './auth.js';
+import { Bridge } from './bridge.js';
+import { Files } from './files.js';
+import { HttpError, cookie, json, readJson } from './http.js';
+import { MODES, Runner } from './runner.js';
+import { Store, openRequests } from './store.js';
+import { Terminals } from './terminals.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const VENDOR = {
+  '/vendor/xterm.mjs': '@xterm/xterm/lib/xterm.mjs',
+  '/vendor/xterm.css': '@xterm/xterm/css/xterm.css',
+  '/vendor/addon-fit.mjs': '@xterm/addon-fit/lib/addon-fit.mjs',
+  '/vendor/marked.js': 'marked/lib/marked.esm.js',
+  '/vendor/purify.js': 'dompurify/dist/purify.es.mjs',
+};
+const PAGES = ['/index.html', '/app.js', '/style.css', '/icon.svg'];
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+const SECURITY = {
+  // img-src has no outside hosts, so a reply can't leak data through an image link.
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
+const COOKIE = 'myai';
+const FS_ERRORS = { ENOENT: [404, 'That file or folder doesn\'t exist.'], EACCES: [403, 'You don\'t have permission for that.'], EPERM: [403, 'You don\'t have permission for that.'], ENOTDIR: [400, 'That is not a folder.'], EISDIR: [400, 'That is a folder.'], ENOSPC: [507, 'The disk is full.'], EROFS: [403, 'That disk is read-only.'] };
+
+export function createApp({ dataDir, home = os.homedir(), workspace = join(home, 'myai-workspace'), query, secure = true }) {
+  mkdirSync(workspace, { recursive: true });
+  const auth = new Auth(dataDir);
+  const store = new Store(dataDir);
+  const files = new Files(home);
+  const clients = new Set();
+
+  // Every open page has one event stream. An agent only hears about connected chats.
+  const emit = (message) => {
+    const data = `data: ${JSON.stringify(message)}\n\n`;
+    for (const client of clients) {
+      if (client.role === 'agent') {
+        if (message.type.startsWith('term')) continue;
+        if (message.chat && store.get(message.chat)?.kind !== 'bridge') continue;
+      }
+      // A page that stopped reading would pile up memory. Drop it; it reconnects.
+      if (client.res.writableLength > 8 * 1024 * 1024) client.res.destroy();
+      else client.res.write(data);
+    }
+  };
+
+  const runner = new Runner({ store, emit, query, workspace });
+  const bridge = new Bridge({ store, emit });
+  const terminals = new Terminals({ emit, home });
+
+  const view = (chat) => ({
+    id: chat.id, title: chat.title, kind: chat.kind, updated: chat.updated, cwd: chat.cwd || workspace, mode: chat.mode || 'default', model: chat.model || '',
+    ...(chat.kind === 'bridge' ? { online: bridge.online(chat.id) } : runner.state(chat.id)),
+  });
+  const chatFor = (id, role) => {
+    const chat = store.get(id);
+    if (!chat || (role === 'agent' && chat.kind !== 'bridge')) throw new HttpError(404, 'That chat doesn\'t exist.');
+    return chat;
+  };
+  const settings = async (body) => {
+    const out = {};
+    if (body.title !== undefined) {
+      if (typeof body.title !== 'string' || !body.title.trim()) throw new HttpError(400, 'Give the chat a name.');
+      out.title = body.title.trim().slice(0, 80);
+    }
+    if (body.mode !== undefined) {
+      if (!MODES.includes(body.mode)) throw new HttpError(400, 'Unknown permission mode.');
+      out.mode = body.mode;
+    }
+    if (body.model !== undefined) {
+      if (typeof body.model !== 'string' || !/^[\w.:[\]-]{0,80}$/.test(body.model)) throw new HttpError(400, 'Unknown model.');
+      out.model = body.model;
+    }
+    if (body.cwd !== undefined) {
+      out.cwd = files.path(body.cwd || workspace);
+      if (!(await stat(out.cwd)).isDirectory()) throw new HttpError(400, 'That is not a folder.');
+    }
+    return out;
+  };
+
+  const routes = [
+    ['GET', '/api/me', 'any', ({ role }) => ({ role, home, workspace, host: os.hostname() })],
+
+    ['GET', '/api/chats', 'any', ({ role }) => store.list().filter((c) => role === 'user' || c.kind === 'bridge').map(view)],
+    ['POST', '/api/chats', 'user', async ({ body }) => {
+      const chat = store.create({ kind: body.kind === 'bridge' ? 'bridge' : 'local', ...await settings(body) });
+      emit({ type: 'chats' });
+      return view(chat);
+    }],
+    ['GET', '/api/chats/:id', 'any', ({ params, role }) => {
+      const chat = chatFor(params.id, role);
+      const events = store.events(chat.id);
+      return { ...view(chat), events, open: [...openRequests(events).keys()] };
+    }],
+    ['PATCH', '/api/chats/:id', 'user', async ({ params, body }) => {
+      const chat = chatFor(params.id, 'user');
+      const next = await settings(body);
+      // Claude Code keeps sessions per folder, so a new folder means a new session.
+      if (next.cwd && next.cwd !== (chat.cwd || workspace)) delete chat.sessionId;
+      Object.assign(chat, next);
+      store.save(chat);
+      emit({ type: 'chats' });
+      return view(chat);
+    }],
+    ['DELETE', '/api/chats/:id', 'user', ({ params }) => {
+      const chat = chatFor(params.id, 'user');
+      if (runner.state(chat.id).running) throw new HttpError(409, 'Stop Claude first.');
+      store.remove(chat.id);
+      emit({ type: 'chats' });
+      return {};
+    }],
+    ['POST', '/api/chats/:id/send', 'user', ({ params, body }) => {
+      const chat = chatFor(params.id, 'user');
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      const attached = Array.isArray(body.files) ? body.files.filter((f) => typeof f === 'string') : [];
+      if (!text && !attached.length) throw new HttpError(400, 'The message is empty.');
+      if (chat.title === 'New chat' && text) {
+        chat.title = text.split('\n')[0].slice(0, 60);
+        emit({ type: 'chats' });
+      }
+      (chat.kind === 'bridge' ? bridge : runner).send(chat, text, attached);
+      return {};
+    }],
+    ['POST', '/api/chats/:id/resolve', 'user', ({ params, body }) => {
+      const chat = chatFor(params.id, 'user');
+      if (!['allow', 'always', 'deny'].includes(body.decision)) throw new HttpError(400, 'Unknown decision.');
+      const answers = body.answers && typeof body.answers === 'object' ? body.answers : {};
+      const done = (chat.kind === 'bridge' ? bridge : runner).answer(chat, body.id, { ...body, answers });
+      if (!done) throw new HttpError(409, 'That was already answered, or Claude has stopped.');
+      return {};
+    }],
+    ['POST', '/api/chats/:id/stop', 'user', ({ params }) => { runner.stop(chatFor(params.id, 'user').id); return {}; }],
+
+    ['POST', '/api/bridge/connect', 'agent', ({ body }) => view(bridge.connect(body.name))],
+    ['POST', '/api/bridge/:id/say', 'agent', ({ params, body }) => ({ seq: bridge.say(bridge.chat(params.id), body.text).seq })],
+    ['POST', '/api/bridge/:id/ask', 'agent', ({ params, body }) => ({ question_id: bridge.ask(bridge.chat(params.id), body.questions).id })],
+    ['POST', '/api/bridge/:id/wait', 'agent', async ({ params, body, signal }) => ({
+      messages: await bridge.wait(bridge.chat(params.id), { ack: body.ack, timeout: Math.min(Math.max(Number(body.timeout) || 0, 0), 55), signal }),
+    })],
+
+    ['GET', '/api/files', 'user', ({ search }) => files.list(search.get('path'))],
+    ['GET', '/api/files/read', 'user', ({ search }) => files.read(search.get('path'))],
+    ['POST', '/api/files/write', 'user', ({ body }) => files.write(body.path, body.text, body.mtime)],
+    ['POST', '/api/files/mkdir', 'user', ({ body }) => files.mkdir(body.path)],
+    ['POST', '/api/files/move', 'user', ({ body }) => files.move(body.from, body.to)],
+    ['POST', '/api/files/trash', 'user', ({ body }) => files.remove(body.path)],
+    ['PUT', '/api/files/upload', 'user', ({ search, req }) => files.upload(search.get('dir') || join(workspace, 'uploads'), search.get('name'), req)],
+    ['GET', '/api/files/download', 'user', async ({ search, res }) => { await files.download(search.get('path'), res, search.has('inline')); }],
+
+    ['GET', '/api/terminals', 'user', () => terminals.list()],
+    ['POST', '/api/terminals', 'user', ({ body }) => terminals.create(body)],
+    ['GET', '/api/terminals/:id', 'user', ({ params }) => terminals.snapshot(params.id)],
+    ['POST', '/api/terminals/:id/input', 'user', ({ params, body }) => { terminals.input(params.id, body.data); return {}; }],
+    ['POST', '/api/terminals/:id/resize', 'user', ({ params, body }) => { terminals.resize(params.id, body.cols, body.rows); return {}; }],
+    ['DELETE', '/api/terminals/:id', 'user', ({ params }) => { terminals.close(params.id); return {}; }],
+
+    ['GET', '/api/system', 'user', () => systemInfo(home)],
+  ].map(([method, path, role, handler]) => ({
+    method, role, handler, pattern: new RegExp(`^${path.replace(/:(\w+)/g, '(?<$1>[\\w-]+)')}$`),
+  }));
+
+  async function login(req, res) {
+    const ip = req.socket.remoteAddress;
+    const wait = auth.retryAfter(ip);
+    if (wait) throw new HttpError(429, `Too many tries. Wait ${wait} seconds.`, { 'Retry-After': wait });
+    const { password } = await readJson(req, 4096);
+    // Count the try before checking, so parallel guesses can't slip past the limit.
+    auth.recordFailure(ip);
+    const role = typeof password === 'string' ? await auth.check(password) : null;
+    if (!role) {
+      if (!auth.hasPassword('user')) throw new HttpError(503, 'No password is set yet. On the PC, run: myai set-password user');
+      throw new HttpError(401, 'Wrong password.');
+    }
+    auth.clearFailures(ip);
+    const { token, maxAge } = auth.issue(role);
+    json(res, 200, { role }, { 'Set-Cookie': `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure ? '; Secure' : ''}` });
+  }
+
+  function stream(req, res, role) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+    res.write('retry: 1500\n\n');
+    const client = { res, role, token: cookie(req, COOKIE) };
+    clients.add(client);
+    res.on('close', () => clients.delete(client));
+  }
+  const beat = setInterval(() => {
+    for (const c of clients) {
+      // Also ends streams whose password has been changed.
+      if (auth.verify(c.token) !== c.role) c.res.end();
+      else c.res.write(': ping\n\n');
+    }
+  }, 20_000);
+  beat.unref();
+
+  async function handle(req, res) {
+    for (const [k, v] of Object.entries(SECURITY)) res.setHeader(k, v);
+    const url = new URL(req.url, 'http://x');
+    const path = url.pathname;
+
+    if (!path.startsWith('/api/')) return asset(req, res, path);
+
+    // Only this site's own pages (or a non-browser client) may change things.
+    const { origin, host } = req.headers;
+    if (req.method !== 'GET' && origin) {
+      let from;
+      try { from = new URL(origin).host; } catch { /* "null" */ }
+      if (from !== host) throw new HttpError(403, 'Blocked a request from another site.');
+    }
+    if (path === '/api/login' && req.method === 'POST') return login(req, res);
+    if (path === '/api/logout' && req.method === 'POST') {
+      return json(res, 200, {}, { 'Set-Cookie': `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? '; Secure' : ''}` });
+    }
+
+    const role = auth.verify(cookie(req, COOKIE));
+    if (!role) throw new HttpError(401, 'Please sign in.');
+    if (path === '/api/events' && req.method === 'GET') return stream(req, res, role);
+
+    for (const route of routes) {
+      const match = route.method === req.method && route.pattern.exec(path);
+      if (!match) continue;
+      if (route.role !== 'any' && route.role !== role) throw new HttpError(403, 'This sign-in can\'t do that.');
+      const closed = new AbortController();
+      res.on('close', () => closed.abort());
+      const body = ['POST', 'PATCH'].includes(req.method) ? await readJson(req) : undefined;
+      const result = await route.handler({ req, res, role, body, params: match.groups ?? {}, search: url.searchParams, signal: closed.signal });
+      if (!res.headersSent && !res.destroyed) json(res, 200, result);
+      return;
+    }
+    throw new HttpError(404, 'Not found.');
+  }
+
+  async function asset(req, res, path) {
+    if (!['GET', 'HEAD'].includes(req.method)) throw new HttpError(405, 'Not allowed.');
+    const page = path === '/' ? '/index.html' : path;
+    const file = PAGES.includes(page) ? join(ROOT, 'public', page) : VENDOR[page] && join(ROOT, 'node_modules', VENDOR[page]);
+    if (!file) throw new HttpError(404, 'Not found.');
+    const data = await readFile(file);
+    res.writeHead(200, { 'Content-Type': TYPES[extname(file)], 'Content-Length': data.length, 'Cache-Control': 'no-cache' });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  }
+
+  return {
+    auth, store,
+    handler(req, res) {
+      handle(req, res).catch((err) => {
+        const known = err instanceof HttpError ? [err.status, err.message] : FS_ERRORS[err.code];
+        if (!known && !res.destroyed) console.error(err);
+        if (res.headersSent) return res.destroy();
+        const [status, message] = known ?? [500, 'Something went wrong on the PC. See: journalctl -u myai'];
+        // The rest of an unread upload would be taken for the next request.
+        if (!req.complete) res.setHeader('Connection', 'close');
+        json(res, status, { error: message }, err.headers);
+      });
+    },
+    close() {
+      clearInterval(beat);
+      runner.stopAll();
+      bridge.close();
+      terminals.closeAll();
+      for (const { res } of clients) res.end();
+    },
+  };
+}
+
+let lastCpu = os.cpus();
+async function systemInfo(home) {
+  const now = os.cpus();
+  let busy = 0, total = 0;
+  now.forEach((cpu, i) => {
+    for (const [k, v] of Object.entries(cpu.times)) {
+      const d = v - (lastCpu[i]?.times[k] ?? 0);
+      total += d;
+      if (k !== 'idle') busy += d;
+    }
+  });
+  lastCpu = now;
+  // MemAvailable counts cache as free, which is what people expect to see.
+  const meminfo = await readFile('/proc/meminfo', 'utf8').catch(() => '');
+  const available = Number(/MemAvailable:\s+(\d+)/.exec(meminfo)?.[1]) * 1024 || os.freemem();
+  const disk = await statfs(home);
+  const gpu = await new Promise((resolve) => {
+    execFile('nvidia-smi', ['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu', '--format=csv,noheader,nounits'], { timeout: 3000 }, (err, out) => {
+      if (err) return resolve(null);
+      const [name, use, used, size, temp] = out.trim().split('\n')[0].split(', ');
+      resolve({ name, use: Number(use), used: used * 2 ** 20, total: size * 2 ** 20, temp: Number(temp) });
+    });
+  });
+  return {
+    host: os.hostname(), cpu: { name: now[0]?.model ?? 'CPU', cores: now.length, use: total ? Math.round((100 * busy) / total) : 0 },
+    memory: { used: os.totalmem() - available, total: os.totalmem() },
+    disk: { used: (disk.blocks - disk.bfree) * disk.bsize, total: disk.blocks * disk.bsize },
+    uptime: os.uptime(), gpu,
+  };
+}

@@ -21,6 +21,13 @@ async function* fakeQuery({ prompt, options }) {
   turns.push({ text, options });
   yield { type: 'system', subtype: 'init', session_id: 'session-1' };
   if (text === 'fail') throw new Error('Not logged in');
+  if (text === 'signed out') {
+    // What the real SDK sends when Claude has no login.
+    const said = 'Not logged in · Please run /login';
+    yield { type: 'assistant', error: 'authentication_failed', message: { content: [{ type: 'text', text: said }] } };
+    yield { type: 'result', subtype: 'success', is_error: true, result: said };
+    throw new Error(`Claude Code returned an error result: ${said}`);
+  }
   if (text === 'hang') await new Promise((_, no) => options.abortController.signal.addEventListener('abort', () => no(new Error('aborted'))));
   if (text === 'permission' || text === 'question') {
     const signal = options.abortController.signal;
@@ -144,6 +151,9 @@ test('errors show up, and stop works', async () => {
   await say(id, 'fail');
   let chat = await until(async () => { const c = await events(id); return !c.running && c; });
   assert.equal(chat.events.at(-1).text, 'Not logged in');
+  await say(id, 'signed out');
+  chat = await until(async () => { const c = await events(id); return !c.running && c; });
+  assert.deepEqual(chat.events.slice(-2).map((e) => e.t), ['user', 'error'], 'one message, not three');
   await say(id, 'hang');
   await say(id, 'queued, must not run');
   await call(user, 'POST', `/api/chats/${id}/stop`, {});

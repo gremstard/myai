@@ -70,6 +70,7 @@ export class Runner {
       await finished;
     }
     run.abort = new AbortController();
+    run.failed = false;
     try {
       const cwd = chat.cwd || this.workspace;
       if (!existsSync(cwd)) throw new Error(`The folder ${cwd} doesn't exist any more.`);
@@ -101,7 +102,8 @@ export class Runner {
         if (message.type === 'result') finish();
       }
     } catch (err) {
-      if (!run.stopped) this.log(chat, { t: 'error', text: err.message || String(err) });
+      // The SDK also throws after an error result, which is already in the chat.
+      if (!run.stopped && !run.failed) this.log(chat, { t: 'error', text: err.message || String(err) });
     } finally {
       finish();
       run.partial = '';
@@ -119,6 +121,9 @@ export class Runner {
         run.partial += delta.text;
         this.emit({ type: 'delta', chat: chat.id, text: delta.text });
       }
+    } else if (m.type === 'assistant' && m.error) {
+      // The error result that follows says the same thing.
+      run.partial = '';
     } else if (m.type === 'assistant') {
       for (const block of m.message.content) {
         const sub = Boolean(m.parent_tool_use_id);
@@ -136,6 +141,7 @@ export class Runner {
       }
     } else if (m.type === 'result' && m.is_error && !run.stopped) {
       const text = m.errors?.join('\n') || m.result || `Claude stopped early (${m.subtype}).`;
+      run.failed = true;
       this.log(chat, { t: 'error', text });
     }
   }

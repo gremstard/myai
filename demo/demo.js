@@ -1,5 +1,13 @@
 // A pretend PC. It answers the site's own requests with made-up data, so the
 // real interface can be tried without a server. Nothing here is saved or sent.
+// Some viewers block browser storage. Then keep it in memory instead.
+for (const name of ['localStorage', 'sessionStorage']) {
+  try { globalThis[name].setItem('test', '1'); globalThis[name].removeItem('test'); } catch {
+    const kept = new Map();
+    Object.defineProperty(globalThis, name, { configurable: true, value: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => { kept.set(k, String(v)); }, removeItem: (k) => { kept.delete(k); }, clear: () => kept.clear() } });
+  }
+}
+
 const HOME = '/home/sam', WORK = `${HOME}/myai-workspace`;
 const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
 const now = Date.now(), MIN = 60_000;

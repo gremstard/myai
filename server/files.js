@@ -10,6 +10,8 @@ const MAX_EDIT = 2 * 1024 * 1024;
 // SVG is left out on purpose: it can carry scripts.
 const IMAGES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 
+const PREVIEWS = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.pdf': 'application/pdf' };
+
 const exists = (path) => lstat(path).then(() => true, () => false);
 
 export class Files {
@@ -41,6 +43,7 @@ export class Files {
     const info = await stat(file);
     if (!info.isFile()) throw new HttpError(400, 'That is not a regular file.');
     if (IMAGES[extname(file).toLowerCase()]) return { path: file, kind: 'image', size: info.size };
+    if (extname(file).toLowerCase() === '.pdf') return { path: file, kind: 'pdf', size: info.size };
     if (info.size > MAX_EDIT) return { path: file, kind: 'binary', size: info.size };
     const data = await readFile(file);
     let text;
@@ -48,7 +51,7 @@ export class Files {
       text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
     } catch { /* not text */ }
     if (text === undefined || text.includes('\0')) return { path: file, kind: 'binary', size: info.size };
-    return { path: file, kind: 'text', text, mtime: info.mtimeMs, size: info.size };
+    return { path: file, kind: 'text', html: Boolean(PREVIEWS[extname(file).toLowerCase()]), text, mtime: info.mtimeMs, size: info.size };
   }
 
   // `mtime` is what the editor loaded. If the file moved on since, don't clobber it.
@@ -126,6 +129,25 @@ export class Files {
       await rm(part, { force: true });
       throw err;
     }
+  }
+
+  // Shows a page or PDF inside the site. Pages run sealed off: they can't read
+  // the site's sign-in, call its API, or load anything from the internet.
+  async preview(p, res) {
+    const file = this.path(p);
+    const type = PREVIEWS[extname(file).toLowerCase()];
+    if (!type) throw new HttpError(400, 'That file has no preview.');
+    const data = await readFile(file);
+    res.writeHead(200, {
+      'Content-Type': type,
+      'Content-Length': data.length,
+      'Cache-Control': 'private, no-store',
+      'X-Frame-Options': 'SAMEORIGIN',
+      'Content-Security-Policy': type === 'application/pdf'
+        ? "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; object-src 'self'; frame-ancestors 'self'"
+        : "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-ancestors 'self'",
+    });
+    res.end(data);
   }
 
   async download(p, res, inline) {

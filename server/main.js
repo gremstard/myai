@@ -23,7 +23,7 @@ if (!app.auth.hasPassword('user')) console.warn('No password is set. Run: myai s
 const servers = [];
 if (secure) {
   const tls = { key: readFileSync(join(certs, 'server.key')), cert: readFileSync(join(certs, 'server.crt')) };
-  servers.push(https.createServer(tls, app.handler).listen(port));
+  servers.push(https.createServer(tls, app.handler).on('upgrade', app.upgrade).listen(port));
   // Plain HTTP only redirects, and hands out the public certificate.
   servers.push(http.createServer((req, res) => {
     if (req.url === '/ca.crt') {
@@ -35,7 +35,7 @@ if (secure) {
   }).listen(httpPort));
 } else {
   // For development only: this computer only, no encryption.
-  servers.push(http.createServer(app.handler).listen(port, '127.0.0.1'));
+  servers.push(http.createServer(app.handler).on('upgrade', app.upgrade).listen(port, '127.0.0.1'));
 }
 for (const server of servers) {
   server.requestTimeout = 0; // Big uploads can take longer than the 5 minute default.

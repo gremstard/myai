@@ -25,9 +25,11 @@
       <button data-tab="chat">Chats</button>
       <button data-tab="files" data-user>Files</button>
       <button data-tab="terminal" data-user>Terminal</button>
+      <button data-tab="screen" data-user>Screen</button>
       <button data-tab="system" data-user>System</button>
     </nav>
     <button id="new-chat" class="primary" data-user>New chat</button>
+    <input id="search" type="search" placeholder="Search chats" aria-label="Search chats">
     <ul id="chats" aria-label="Chats"></ul>
     <footer><span id="who"></span><button id="logout">Sign out</button></footer>
   </aside>
@@ -41,6 +43,7 @@
         <button id="chat-title" title="Rename"></button>
         <span id="chat-status"></span>
         <span class="grow"></span>
+        <button id="chat-pin" data-user>Pin</button>
         <button id="chat-delete" data-user>Delete</button>
       </header>
       <div id="log" tabindex="-1"></div>
@@ -84,7 +87,7 @@
       </header>
       <div id="file-list"></div>
       <div id="editor" hidden>
-        <header class="bar"><button id="edit-close">Back</button><span id="edit-name"></span><span class="grow"></span><button id="edit-download">Download</button><button id="edit-save" class="primary">Save</button></header>
+        <header class="bar"><button id="edit-close">Back</button><span id="edit-name"></span><span class="grow"></span><button id="edit-preview">Preview</button><button id="edit-download">Download</button><button id="edit-save" class="primary">Save</button></header>
         <textarea id="edit-text" spellcheck="false" autocapitalize="off" aria-label="File contents"></textarea>
         <div id="preview"></div>
       </div>
@@ -102,9 +105,27 @@
       <div id="term"></div>
     </section>
 
+    <section id="tab-screen" hidden>
+      <header class="bar">
+        <button class="icon phone menu" aria-label="Open menu">☰</button>
+        <span id="screen-status" role="status"></span>
+        <span class="grow"></span>
+        <span id="screen-tools" hidden>
+          <label class="check"><input type="checkbox" id="screen-watch"> Only watch</label>
+          <label class="check"><input type="checkbox" id="screen-fit" checked> Fit</label>
+          <button id="screen-keys">Keyboard</button>
+          <button id="screen-paste">Send text</button>
+          <button id="screen-full">Full screen</button>
+        </span>
+        <button id="screen-connect" class="primary">Connect</button>
+      </header>
+      <div id="screen"></div>
+      <textarea id="screen-input" aria-label="Type on the PC" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+    </section>
+
     <section id="tab-system" hidden>
-      <header class="bar"><button class="icon phone menu" aria-label="Open menu">☰</button><strong id="sys-host"></strong></header>
-      <div id="system"></div>
+      <header class="bar"><button class="icon phone menu" aria-label="Open menu">☰</button><strong id="sys-host"></strong><span class="grow"></span><button id="notify">Turn on notifications</button><button id="instructions">Claude's instructions</button></header>
+      <div id="scroll"><div id="system"></div><form id="hardware" hidden></form></div>
     </section>
   </main>
 </div>

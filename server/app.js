@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { Auth } from './auth.js';
 import { Bridge } from './bridge.js';
 import { Files } from './files.js';
+import { hardware } from './hardware.js';
 import { HttpError, cookie, json, readJson } from './http.js';
 import { MODES, Runner } from './runner.js';
+import { Screen } from './screen.js';
 import { Store, openRequests } from './store.js';
 import { Terminals } from './terminals.js';
 
@@ -20,11 +22,12 @@ const VENDOR = {
   '/vendor/marked.js': 'marked/lib/marked.esm.js',
   '/vendor/purify.js': 'dompurify/dist/purify.es.mjs',
 };
+const NOVNC = /^\/vendor\/novnc\/((?:core|vendor)\/[\w/-]+\.js)$/;
 const PAGES = ['/index.html', '/app.js', '/style.css', '/icon.svg'];
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 const SECURITY = {
   // img-src has no outside hosts, so a reply can't leak data through an image link.
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -56,9 +59,10 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
   const runner = new Runner({ store, emit, query, workspace });
   const bridge = new Bridge({ store, emit });
   const terminals = new Terminals({ emit, home });
+  const screen = new Screen({ home });
 
   const view = (chat) => ({
-    id: chat.id, title: chat.title, kind: chat.kind, updated: chat.updated, cwd: chat.cwd || workspace, mode: chat.mode || 'default', model: chat.model || '',
+    id: chat.id, title: chat.title, kind: chat.kind, updated: chat.updated, cwd: chat.cwd || workspace, mode: chat.mode || 'default', model: chat.model || '', pinned: Boolean(chat.pinned),
     ...(chat.kind === 'bridge' ? { online: bridge.online(chat.id) } : runner.state(chat.id)),
   });
   const chatFor = (id, role) => {
@@ -72,6 +76,7 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       if (typeof body.title !== 'string' || !body.title.trim()) throw new HttpError(400, 'Give the chat a name.');
       out.title = body.title.trim().slice(0, 80);
     }
+    if (body.pinned !== undefined) out.pinned = body.pinned === true;
     if (body.mode !== undefined) {
       if (!MODES.includes(body.mode)) throw new HttpError(400, 'Unknown permission mode.');
       out.mode = body.mode;
@@ -95,6 +100,14 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       const chat = store.create({ kind: body.kind === 'bridge' ? 'bridge' : 'local', ...await settings(body) });
       emit({ type: 'chats' });
       return view(chat);
+    }],
+    ['GET', '/api/search', 'any', ({ search, role }) => {
+      const words = (search.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+      if (!words.length) return [];
+      return store.list().filter((c) => role === 'user' || c.kind === 'bridge').filter((c) => {
+        const text = `${c.title}\n${store.events(c.id).filter((e) => e.t === 'user' || e.t === 'text').map((e) => e.text).join('\n')}`.toLowerCase();
+        return words.every((w) => text.includes(w));
+      }).map((c) => c.id);
     }],
     ['GET', '/api/chats/:id', 'any', ({ params, role }) => {
       const chat = chatFor(params.id, role);
@@ -156,6 +169,13 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     ['PUT', '/api/files/upload', 'user', ({ search, req }) => files.upload(search.get('dir') || join(workspace, 'uploads'), search.get('name'), req)],
     ['GET', '/api/files/download', 'user', async ({ search, res }) => { await files.download(search.get('path'), res, search.has('inline')); }],
 
+    ['GET', '/api/files/preview', 'user', async ({ search, res }) => { await files.preview(search.get('path'), res); }],
+
+    ['GET', '/api/screen', 'user', async () => {
+      const { ready, reason } = await screen.status();
+      return { ready, reason };
+    }],
+
     ['GET', '/api/terminals', 'user', () => terminals.list()],
     ['POST', '/api/terminals', 'user', ({ body }) => terminals.create(body)],
     ['GET', '/api/terminals/:id', 'user', ({ params }) => terminals.snapshot(params.id)],
@@ -164,6 +184,8 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     ['DELETE', '/api/terminals/:id', 'user', ({ params }) => { terminals.close(params.id); return {}; }],
 
     ['GET', '/api/system', 'user', () => systemInfo(home)],
+    ['GET', '/api/hardware', 'user', () => hardware()],
+    ['POST', '/api/hardware', 'user', ({ body }) => hardware(body)],
   ].map(([method, path, role, handler]) => ({
     method, role, handler, pattern: new RegExp(`^${path.replace(/:(\w+)/g, '(?<$1>[\\w-]+)')}$`),
   }));
@@ -193,6 +215,7 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     res.on('close', () => clients.delete(client));
   }
   const beat = setInterval(() => {
+    screen.check();
     for (const c of clients) {
       // Also ends streams whose password has been changed.
       if (auth.verify(c.token) !== c.role) c.res.end();
@@ -241,7 +264,10 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
   async function asset(req, res, path) {
     if (!['GET', 'HEAD'].includes(req.method)) throw new HttpError(405, 'Not allowed.');
     const page = path === '/' ? '/index.html' : path;
-    const file = PAGES.includes(page) ? join(ROOT, 'public', page) : VENDOR[page] && join(ROOT, 'node_modules', VENDOR[page]);
+    const novnc = NOVNC.exec(page)?.[1];
+    const file = PAGES.includes(page) ? join(ROOT, 'public', page)
+      : novnc ? join(ROOT, 'node_modules/@novnc/novnc', novnc)
+        : VENDOR[page] && join(ROOT, 'node_modules', VENDOR[page]);
     if (!file) throw new HttpError(404, 'Not found.');
     const data = await readFile(file);
     res.writeHead(200, { 'Content-Type': TYPES[extname(file)], 'Content-Length': data.length, 'Cache-Control': 'no-cache' });
@@ -261,8 +287,22 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
         json(res, status, { error: message }, err.headers);
       });
     },
+    // The screen is the only thing that uses a WebSocket.
+    upgrade(req, socket, head) {
+      socket.on('error', () => socket.destroy());
+      const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+      const token = cookie(req, COOKIE);
+      let from;
+      try { from = new URL(req.headers.origin).host; } catch { /* missing */ }
+      // Browsers let any site open WebSockets, so the origin must match exactly.
+      if (from !== req.headers.host) return refuse('403 Forbidden');
+      if (req.url !== '/api/screen/connect') return refuse('404 Not Found');
+      if (auth.verify(token) !== 'user') return refuse('401 Unauthorized');
+      screen.accept(req, socket, head, () => auth.verify(token) === 'user');
+    },
     close() {
       clearInterval(beat);
+      screen.close();
       runner.stopAll();
       bridge.close();
       terminals.closeAll();

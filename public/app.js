@@ -10,6 +10,8 @@ const el = (tag, props = {}, ...children) => {
   return node;
 };
 const q = encodeURIComponent;
+// The demo swaps this out, because it has no server behind it.
+const fileUrl = globalThis.myaiFileUrl ?? ((kind, path) => `/api/files/${kind}path=${q(path)}`);
 
 let me, chats = [], chat = null, tab = 'chat', attached = [], source;
 
@@ -79,6 +81,23 @@ const short = (path) => (path === me.home || path?.startsWith(`${me.home}/`) ? `
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   if (node.tagName === 'A') { node.target = '_blank'; node.rel = 'noopener noreferrer'; }
 });
+async function copy(button, text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = 'Copied';
+    setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+  } catch { toast('This browser blocked copying. Select the text instead.'); }
+}
+const copyButton = (text) => el('button', { type: 'button', className: 'copy', textContent: 'Copy', onclick: (e) => copy(e.target, text) });
+function reply(text) {
+  const body = markdown(text);
+  body.querySelectorAll('pre').forEach((pre) => {
+    const box = el('div', { className: 'code' });
+    pre.replaceWith(box);
+    box.append(pre, copyButton(pre.textContent));
+  });
+  return el('div', { className: 'reply' }, body, copyButton(text));
+}
 const markdown = (text) => el('div', {
   className: 'md',
   innerHTML: DOMPurify.sanitize(marked.parse(text, { gfm: true, breaks: true }), { FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select'], FORBID_ATTR: ['style', 'class', 'id'] }),
@@ -151,6 +170,7 @@ function listen() {
     if (item && m.type === 'state') item.running = m.running;
     if (item && m.type === 'online') item.online = m.online;
     if (item && m.type === 'event') item.updated = m.event.at;
+    if (item) notify(item, m);
     if (m.type !== 'delta') renderList();
     if (!chat || m.chat !== chat.id) return;
     if (m.type === 'event') addEvent(m.event);
@@ -164,7 +184,8 @@ function listen() {
 
 function openTab(name) {
   tab = name;
-  for (const s of ['chat', 'files', 'terminal', 'system']) $(`tab-${s}`).hidden = s !== name;
+  if (name !== 'screen') disconnectScreen();
+  for (const s of ['chat', 'files', 'terminal', 'screen', 'system']) $(`tab-${s}`).hidden = s !== name;
   document.querySelectorAll('#tabs button').forEach((b) => b.toggleAttribute('aria-current', b.dataset.tab === name));
   $('side').classList.remove('open');
 }
@@ -173,7 +194,8 @@ document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('cli
   try {
     if (tab === 'files' && !folder) await openFolder(localStorage.getItem('folder') || me.workspace).catch(() => openFolder(me.home));
     if (tab === 'terminal') await loadTerminals();
-    if (tab === 'system') await loadSystem();
+    if (tab === 'screen') await connectScreen();
+    if (tab === 'system') await Promise.all([loadSystem(), loadHardware()]);
   } catch (err) { toast(err.message); }
 }));
 document.querySelectorAll('.menu').forEach((b) => b.addEventListener('click', () => $('side').classList.add('open')));
@@ -193,15 +215,29 @@ async function loadChats() {
 }
 
 function renderList() {
-  chats.sort((a, b) => b.updated - a.updated);
-  $('chats').replaceChildren(...chats.map((c) => {
-    const tag = c.kind === 'bridge' ? (c.online ? 'connected' : 'away') : c.running ? 'working' : '';
+  chats.sort((a, b) => b.pinned - a.pinned || b.updated - a.updated);
+  const shown = found ? chats.filter((c) => found.has(c.id)) : chats;
+  if (!shown.length && found) return $('chats').replaceChildren(el('li', { className: 'note', textContent: 'No chats match.' }));
+  $('chats').replaceChildren(...shown.map((c) => {
+    const tag = c.kind === 'bridge' ? (c.online ? 'connected' : 'away') : c.running ? 'working' : c.pinned ? 'pinned' : '';
     const button = el('button', { onclick: () => { openTab('chat'); openChat(c.id).catch((err) => toast(err.message)); } },
       el('span', { className: 'name', textContent: c.title }), tag && el('span', { className: 'tag', textContent: tag }));
     if (c.id === chat?.id) button.setAttribute('aria-current', 'true');
     return el('li', {}, button);
   }));
 }
+
+let found = null, searching;
+$('search').addEventListener('input', () => {
+  clearTimeout(searching);
+  searching = setTimeout(async () => {
+    const text = $('search').value.trim();
+    try {
+      const ids = text ? new Set(await api(`/api/search?q=${q(text)}`)) : null;
+      if ($('search').value.trim() === text) { found = ids; renderList(); }
+    } catch (err) { toast(err.message); }
+  }, 200);
+});
 
 let opening = 0;
 async function openChat(id, keepScroll) {
@@ -220,7 +256,8 @@ function renderBar() {
   const agent = me.role === 'agent';
   $('chat-title').textContent = chat?.title ?? '';
   $('chat-title').disabled = agent;
-  $('chat-delete').hidden = !chat || agent;
+  $('chat-delete').hidden = $('chat-pin').hidden = !chat || agent;
+  $('chat-pin').textContent = chat?.pinned ? 'Unpin' : 'Pin';
   $('composer').hidden = !chat;
   if (!chat) { $('chat-status').textContent = ''; return; }
   const bridge = chat.kind === 'bridge';
@@ -298,7 +335,9 @@ function drawEvent(e) {
   if (e.t === 'user') {
     log.append(el('div', { className: 'user' }, e.text, ...(e.files ?? []).map((f) => el('div', {}, el('span', { className: 'file-chip', textContent: short(f) })))));
   } else if (e.t === 'text') {
-    log.append(markdown(e.text));
+    log.append(reply(e.text));
+  } else if (e.t === 'thinking') {
+    log.append(el('details', { className: 'thinking' }, el('summary', { textContent: 'Thinking' }), markdown(e.text)));
   } else if (e.t === 'tool') {
     const node = el('details', { className: 'tool' }, el('summary', {}, `${e.name} `, el('code', { textContent: summary(e.input) })), el('pre', { textContent: details(e.input) }));
     node.dataset.tool = e.id;
@@ -413,6 +452,7 @@ on('mode', 'change', async () => {
   await patch({ mode: $('mode').value }).finally(renderBar);
   if (chat.running) toast('This applies from your next message.');
 });
+on('chat-pin', 'click', () => patch({ pinned: !chat.pinned }));
 on('model', 'change', () => patch({ model: $('model').value }));
 on('folder', 'click', async () => {
   const cwd = await ask({ title: 'Folder Claude works in', text: 'Changing it starts Claude fresh in this chat. It won\'t remember earlier messages.', value: chat.cwd, ok: 'Change' });
@@ -500,15 +540,19 @@ async function openFolder(path) {
       }) })))));
   if (!shown.length) $('file-list').append(el('p', { className: 'note', textContent: folder.entries.length ? 'Only hidden files here. Tick “Hidden” to see them.' : 'This folder is empty. Drop files here to upload them.' }));
 }
-const download = (path) => { el('a', { href: `/api/files/download?path=${q(path)}`, download: '' }).click(); };
+const download = (path) => { el('a', { href: fileUrl('download?', path), download: '' }).click(); };
 
 async function openFile(path) {
   const file = await api(`/api/files/read?path=${q(path)}`);
   editing = { ...file, dirty: false };
   $('editor').hidden = false;
+  showPreview(false);
+  $('edit-preview').hidden = !file.html;
   $('edit-text').hidden = $('edit-save').hidden = file.kind !== 'text';
   $('preview').hidden = file.kind === 'text';
-  $('preview').replaceChildren(file.kind === 'image' ? el('img', { src: `/api/files/download?inline&path=${q(path)}`, alt: path })
+  $('preview').classList.toggle('page', file.kind === 'pdf');
+  if (file.kind !== 'text') $('preview').replaceChildren(file.kind === 'image' ? el('img', { src: fileUrl('download?inline&', path), alt: path })
+    : file.kind === 'pdf' ? el('iframe', { src: fileUrl('preview?', path), title: path })
     : el('p', { className: 'note', textContent: `This file can't be edited here (${bytes(file.size)}). It isn't plain text, or it's over 2 MB. You can download it.` }));
   if (file.kind === 'text') {
     // Text boxes turn Windows line endings into plain ones. Remember, to put them back.
@@ -520,6 +564,19 @@ async function openFile(path) {
   }
   editName();
 }
+function showPreview(on) {
+  $('edit-preview').textContent = on ? 'Edit' : 'Preview';
+  $('edit-text').hidden = on;
+  $('preview').hidden = !on;
+  $('preview').classList.toggle('page', on);
+  // The sandbox seals off whatever the page tries to do.
+  $('preview').replaceChildren(...(on ? [Object.assign(el('iframe', { title: `Preview of ${editing.path}` }), { sandbox: 'allow-scripts', src: fileUrl('preview?', editing.path) })] : []));
+}
+on('edit-preview', 'click', async () => {
+  const show = $('preview').hidden;
+  if (show && editing.dirty) await save();
+  if (!show || !editing.dirty) showPreview(show);
+});
 const editName = () => { $('edit-name').textContent = `${short(editing.path)}${editing.dirty ? ' (not saved)' : ''}`; };
 async function save(mtime = editing.mtime) {
   const file = editing, value = $('edit-text').value;
@@ -634,11 +691,117 @@ on('term-close', 'click', async () => { if (term) await api(`/api/terminals/${te
 $('term-keys').addEventListener('click', (e) => { const k = KEYS[e.target.dataset.key]; if (k && term) { typeKeys(term, k); term.view.focus(); } });
 new ResizeObserver(() => { if (tab === 'terminal' && term) term.fit.fit(); }).observe($('term'));
 
+// ---------- screen ----------
+
+let rfb = null, screenTry = 0;
+
+function screenNote(text) {
+  $('screen').replaceChildren(el('p', { className: 'note', textContent: text }));
+}
+function screenState(on, text) {
+  $('screen-status').textContent = text;
+  $('screen-tools').hidden = !on;
+  $('screen-connect').textContent = on ? 'Disconnect' : 'Connect';
+}
+async function connectScreen() {
+  if (rfb) return;
+  const ticket = screenTry += 1;
+  screenState(false, 'Connecting…');
+  $('screen').replaceChildren();
+  try {
+    const [{ default: RFB }, status] = await Promise.all([import('/vendor/novnc/core/rfb.js'), api('/api/screen')]);
+    if (ticket !== screenTry) return;
+    if (!status.ready) { screenState(false, 'Not available'); screenNote(status.reason); return; }
+    const mine = rfb = new RFB($('screen'), `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/screen/connect`, { shared: true });
+    mine.scaleViewport = $('screen-fit').checked;
+    mine.viewOnly = $('screen-watch').checked;
+    mine.background = '#101311';
+    mine.addEventListener('connect', () => { if (rfb === mine) { screenState(true, `Controlling ${me.host}`); mine.focus(); } });
+    mine.addEventListener('disconnect', (e) => {
+      if (rfb !== mine) return;
+      rfb = null;
+      screenState(false, 'Disconnected');
+      screenNote(e.detail.clean ? 'The PC ended the connection. The desktop may have signed out.' : 'The connection dropped. Press Connect to try again.');
+    });
+    // Text copied on the PC lands on this device's clipboard, when the browser allows it.
+    mine.addEventListener('clipboard', (e) => navigator.clipboard?.writeText(e.detail.text).catch(() => {}));
+  } catch (err) {
+    if (ticket === screenTry) { screenState(false, 'Not connected'); screenNote(err.message); }
+  }
+}
+function disconnectScreen() {
+  screenTry += 1;
+  const old = rfb;
+  rfb = null;
+  old?.disconnect();
+  screenState(false, '');
+}
+on('screen-connect', 'click', async () => {
+  if (!rfb) return connectScreen();
+  disconnectScreen();
+  screenNote('Press Connect to see the PC\'s screen.');
+});
+$('screen-fit').addEventListener('change', () => { if (rfb) rfb.scaleViewport = $('screen-fit').checked; });
+$('screen-watch').addEventListener('change', () => { if (rfb) rfb.viewOnly = $('screen-watch').checked; });
+on('screen-full', 'click', () => (document.fullscreenElement ? document.exitFullscreen() : $('screen').requestFullscreen()));
+const sendText = (text) => {
+  for (const c of text) {
+    const code = c.codePointAt(0);
+    // Keys are named by X11 numbers: Latin letters match, the rest are offset.
+    rfb?.sendKey(c === '\n' ? 0xff0d : c === '\t' ? 0xff09 : code < 0x100 ? code : 0x1000000 + code);
+  }
+};
+on('screen-paste', 'click', async () => {
+  const text = await ask({ title: 'Send text to the PC', text: 'It is typed wherever the cursor is on the PC.', value: '', ok: 'Send' });
+  if (text) sendText(text);
+});
+// Phones only show a keyboard for a text box, so type into a hidden one.
+$('screen-keys').addEventListener('click', () => { $('screen-input').value = ' '; $('screen-input').focus(); });
+$('screen-input').addEventListener('input', () => {
+  const { value } = $('screen-input');
+  if (value === '') rfb?.sendKey(0xff08); else sendText(value.slice(1));
+  $('screen-input').value = ' ';
+});
+
+// ---------- notifications and instructions ----------
+
+const canNotify = 'Notification' in globalThis && isSecureContext;
+function notifyButton() {
+  $('notify').hidden = !canNotify || Notification.permission !== 'default';
+}
+on('notify', 'click', async () => {
+  if (await Notification.requestPermission() === 'granted') toast('You\'ll hear when Claude needs you or finishes, while MyAI is open in a tab.');
+  notifyButton();
+});
+function notify(item, m) {
+  if (!canNotify || Notification.permission !== 'granted' || !document.hidden || me.role !== 'user') return;
+  const why = m.type === 'state' && !m.running ? 'Claude finished.'
+    : m.type === 'event' && m.event.t === 'perm' ? 'Claude needs your permission.'
+      : m.type === 'event' && m.event.t === 'ask' ? 'Claude has a question.'
+        : m.type === 'event' && m.event.t === 'text' && item.kind === 'bridge' ? 'New message from Claude.' : null;
+  if (!why) return;
+  const n = new Notification(item.title, { body: why, tag: item.id, icon: '/icon.svg' });
+  n.onclick = () => { window.focus(); openTab('chat'); openChat(item.id).catch(() => {}); };
+}
+// Claude Code reads this file at the start of every chat.
+on('instructions', 'click', async () => {
+  const dir = `${me.home}/.claude`, path = `${dir}/CLAUDE.md`;
+  try { await api(`/api/files/read?path=${q(path)}`); } catch (err) {
+    if (err.status !== 404) throw err;
+    await post('/api/files/mkdir', { path: dir }).catch(() => {});
+    await post('/api/files/write', { path, text: '# Instructions for Claude\n\nWrite here how you want Claude to work. It reads this in every chat.\n' });
+  }
+  openTab('files');
+  await openFolder(dir);
+  await openFile(path);
+});
+
 // ---------- system ----------
 
 async function loadSystem() {
   const s = await api('/api/system');
   $('sys-host').textContent = s.host;
+  notifyButton();
   const meter = (name, value, text) => el('div', { className: 'meter' }, el('div', {}, el('span', { textContent: name }), el('span', { textContent: text })), el('progress', { max: 100, value, ariaLabel: name }));
   // Memory is sold in units of 1024, disks in units of 1000.
   const part = (name, x, step) => meter(name, (100 * x.used) / x.total, `${bytes(x.used, step)} of ${bytes(x.total, step)}`);
@@ -648,6 +811,68 @@ async function loadSystem() {
     ...(s.gpu ? [meter(s.gpu.name, s.gpu.use, `${s.gpu.use}%, ${s.gpu.temp} °C`), part('Graphics memory', s.gpu, 1024)] : []),
     el('p', { className: 'note', textContent: `On for ${h >= 48 ? `${Math.floor(h / 24)} days` : h ? `${h} h` : `${Math.floor(s.uptime / 60)} min`}.` }));
 }
+const FAN = {
+  'force-on': ['Force on', 'Full speed, all the time.'],
+  on: ['On', 'A steady medium speed.'],
+  auto: ['Auto', 'The PC decides, as it does without MyAI.'],
+  off: ['Off', 'Fans stop. They turn slowly if something gets warm (70 °C), then stop again.'],
+  'force-off': ['Force off', 'Fans stay stopped until a part gets close to its limit (85 °C). Then they come back until it cools.'],
+};
+let hardwareBusy = false;
+async function loadHardware(change) {
+  if (change) hardwareBusy = true;
+  let h;
+  try {
+    h = change ? await post('/api/hardware', change) : await api('/api/hardware');
+  } catch (err) {
+    if (change) throw err;
+    $('hardware').hidden = false;
+    $('hardware').replaceChildren(el('h2', { textContent: 'Noise and lights' }), el('p', { className: 'note', textContent: err.message }));
+    return;
+  } finally { if (change) hardwareBusy = false; }
+  // Don't redraw the times while somebody is typing one.
+  if ($('hardware').contains(document.activeElement) && document.activeElement.type === 'time' && !change) return;
+  const focus = document.activeElement?.dataset?.focus;
+  const set = (body) => async () => { try { await loadHardware(body()); } catch (err) { toast(err.message); loadHardware(); } };
+  const segment = (key, label, on, body, before) => {
+    const b = el('button', { type: 'button', textContent: label, onclick: async () => { if (!before || await before()) await set(() => body)(); } });
+    b.dataset.focus = key;
+    b.setAttribute('aria-pressed', on);
+    return b;
+  };
+  const from = el('input', { type: 'time', value: h.night.from, ariaLabel: 'Night starts', required: true });
+  const to = el('input', { type: 'time', value: h.night.to, ariaLabel: 'Night ends', required: true });
+  const night = el('input', { type: 'checkbox', checked: h.night.on });
+  night.dataset.focus = 'night';
+  const saveNight = set(() => ({ night: { on: night.checked, from: from.value, to: to.value } }));
+  for (const input of [from, to, night]) input.onchange = () => { if (from.value && to.value) saveNight(); };
+  const temps = Object.entries(h.temps).map(([k, t]) => `${{ cpu: 'Processor', gpu: 'Graphics card', disk: 'Disk' }[k]} ${Math.round(t)} °C`).join(', ');
+  $('hardware').hidden = false;
+  $('hardware').replaceChildren(
+    el('h2', { textContent: 'Fans' }),
+    el('div', { className: 'segments' }, ...Object.entries(FAN).map(([key, [label]]) => segment(key, label, h.fan === key, { fan: key }, key === 'force-off' && (() =>
+      ask({ title: 'Force the fans off?', text: 'Parts will run hot, and the PC may slow down. Fans only come back when something is close to its limit. “Off” is almost as quiet and easier on the PC.', ok: 'Force off', danger: true }))))),
+    el('p', { className: 'note', textContent: `${FAN[h.fan][1]}${h.night_now ? ' Night mode chose this.' : ''}` }),
+    ...(h.note ? [el('p', { className: 'warn', textContent: h.note })] : []),
+    ...h.fans.map((f) => {
+      const box = el('input', { type: 'checkbox', checked: !f.skip, disabled: f.pump, onchange: set(() => ({ skip: h.fans.filter((x) => (x.id === f.id ? !x.skip : x.skip)).map((x) => x.id) })) });
+      box.dataset.focus = f.id;
+      return el('label', { className: 'fan-row' }, box, el('span', { className: 'grow', textContent: f.label + (f.pump ? ' (left alone, for safety)' : '') }), el('span', { textContent: f.rpm == null ? '' : f.rpm ? `${f.rpm} rpm` : 'stopped' }));
+    }),
+    ...(h.fans.length ? [] : [el('p', { className: 'note', textContent: 'Linux can\'t see this motherboard\'s fan controls. Set a silent fan curve in the BIOS instead.' })]),
+    ...(h.gpu_fan == null ? [] : [el('div', { className: 'fan-row' }, el('span', { className: 'grow', textContent: 'Graphics card (stops by itself when cool)' }), el('span', { textContent: h.gpu_fan ? `${h.gpu_fan}%` : 'stopped' }))]),
+    el('p', { className: 'note', textContent: temps }),
+    el('h2', { textContent: 'Lights' }),
+    el('div', { className: 'segments' }, segment('lights-on', 'On', h.lights, { lights: true }), segment('lights-off', 'Off', !h.lights, { lights: false })),
+    el('p', { className: 'note', textContent: h.lights_busy ? 'Changing the lights…' : h.light_error ?? (h.light_devices ? h.light_devices.length ? `Controls: ${h.light_devices.join(', ')}.` : 'No controllable lights were found.' : '') }),
+    el('h2', { textContent: 'Night mode' }),
+    el('label', { className: 'check' }, night, 'Every night, turn fans and lights off'),
+    el('div', { className: 'row' }, 'From', from, 'to', to),
+    el('p', { className: 'note', textContent: 'Claude and your chats keep running. Anything you change by hand during the night wins until morning.' }));
+  if (focus) $('hardware').querySelector(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+}
+
+setInterval(() => { if (tab === 'system' && !hardwareBusy && !document.hidden && !$('app').hidden) loadHardware().catch(() => {}); }, 4000);
 setInterval(() => { if (tab === 'system' && !document.hidden && !$('app').hidden) loadSystem().catch(() => {}); }, 4000);
 
 start().catch((err) => { if (err.status !== 401) { showLogin(); $('login-error').textContent = err.message; } });

@@ -84,6 +84,7 @@ export class Runner {
           ...(mode === 'bypassPermissions' && { allowDangerouslySkipPermissions: true }),
           ...(chat.model && { model: chat.model }),
           ...(chat.sessionId && { resume: chat.sessionId }),
+          thinking: { type: 'adaptive', display: 'summarized' },
           includePartialMessages: true,
           settingSources: ['user', 'project', 'local'],
           systemPrompt: {
@@ -127,7 +128,9 @@ export class Runner {
     } else if (m.type === 'assistant') {
       for (const block of m.message.content) {
         const sub = Boolean(m.parent_tool_use_id);
-        if (block.type === 'text' && block.text.trim() && !sub) {
+        if (block.type === 'thinking' && block.thinking?.trim() && !sub) {
+          this.log(chat, { t: 'thinking', text: block.thinking });
+        } else if (block.type === 'text' && block.text.trim() && !sub) {
           run.partial = '';
           this.log(chat, { t: 'text', text: block.text });
         } else if (block.type === 'tool_use' && block.name !== 'AskUserQuestion') {

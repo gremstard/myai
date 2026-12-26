@@ -14,6 +14,14 @@ curl -fsS http://localhost/ca.crt | cmp - "$ca"
 "${site[@]}" https://myai.local/api/login -d "{\"password\":\"$pw\"}"
 "${site[@]}" https://myai.local/api/system
 
+# The fan service answers. This machine has no fans, so it must say it stays automatic.
+"${site[@]}" https://myai.local/api/hardware | grep '"fan": *"auto"'
+"${site[@]}" https://myai.local/api/hardware -d '{"fan":"off","night":{"on":true,"from":"23:00","to":"08:00"}}' | tee /dev/stderr | grep "can't be read"
+sudo grep '"on": true' /var/lib/myai-hw/state.json
+"${site[@]}" https://myai.local/api/hardware -d '{"fan":"auto","night":{"on":false,"from":"23:00","to":"08:00"}}' >/dev/null
+sudo systemctl kill -s KILL myai-hw; sleep 6; systemctl is-active myai-hw
+openrgb --version || echo "OpenRGB is missing"
+
 # The terminal, on Linux.
 id=$("${site[@]}" https://myai.local/api/terminals -d '{}' | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
 "${site[@]}" "https://myai.local/api/terminals/$id/input" -d '{"data":"echo $((6*7))x; sudo -n id -u\r"}'
@@ -34,5 +42,5 @@ grep -q '"t":"error"' <<< "$out"
 
 # The Claude side.
 myai link
-myai send "hello from Debian"
+myai send "hello from Ubuntu"
 "${site[@]}" https://myai.local/api/chats | grep '"kind":"bridge"'

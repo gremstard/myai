@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
-# Installs or updates MyAI on Debian. Run as your normal user: ./install.sh
+# Installs or updates MyAI on Ubuntu. Run as your normal user: ./install.sh
+#   --allow-sleep  leave the PC's sleep settings alone
+#   --auto-login   open the desktop by itself after a restart, so you can always control the screen
 set -euo pipefail
 
 NAME=myai.local
 APP=/opt/myai
 DATA="$HOME/.local/share/myai"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ALLOW_SLEEP=0
-[[ "${1:-}" == --allow-sleep ]] && ALLOW_SLEEP=1
+ALLOW_SLEEP=0 AUTO_LOGIN=0
+for arg in "$@"; do
+  case $arg in
+    --allow-sleep) ALLOW_SLEEP=1 ;;
+    --auto-login) AUTO_LOGIN=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
 
 step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\n%s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -ne 0 ]] || die "Run this as your normal user, not root. It asks for sudo when needed."
-command -v apt-get >/dev/null || die "This installer is for Debian and systems based on it."
+command -v apt-get >/dev/null || die "This installer is for Ubuntu and systems like it."
 sudo true || die "Your user can't use sudo yet. Run this, then restart the PC:
   su -c 'apt-get install -y sudo && /usr/sbin/usermod -aG sudo $USER'"
 
 step "Installing system packages"
 sudo apt-get update -q
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm build-essential python3 openssl curl ca-certificates git iproute2 avahi-daemon libnss-mdns
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm build-essential python3 openssl curl ca-certificates git iproute2 avahi-daemon libnss-mdns x11vnc
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q openrgb || echo "OpenRGB could not be installed, so light control won't work. Everything else will."
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' || die "MyAI needs Node.js 20 or newer. This system has $(node -v)."
 
 if ! systemctl is-active --quiet myai; then
@@ -46,7 +55,7 @@ bash scripts/make-cert.sh "$DATA/certs" "$NAME"
 # Copy next to the old version, then swap, so a failed copy breaks nothing.
 sudo rm -rf "$APP.new"
 sudo mkdir -p "$APP.new"
-sudo cp -r package.json server bin public node_modules "$APP.new/"
+sudo cp -r package.json server bin public hardware node_modules "$APP.new/"
 sudo chown -R root:root "$APP.new"
 sudo chmod -R u=rwX,go=rX "$APP.new"
 sudo rm -rf "$APP.old"
@@ -73,6 +82,16 @@ if [[ $ALLOW_SLEEP -eq 0 ]]; then
   sudo systemctl mask -q sleep.target suspend.target hibernate.target hybrid-sleep.target
 fi
 
+if [[ $AUTO_LOGIN -eq 1 ]]; then
+  if [[ -d /etc/lightdm ]]; then
+    sudo mkdir -p /etc/lightdm/lightdm.conf.d
+    printf '[Seat:*]\nautologin-user=%s\nautologin-user-timeout=0\n' "$USER" | sudo tee /etc/lightdm/lightdm.conf.d/60-myai.conf >/dev/null
+    echo "The desktop will open by itself after a restart. Anyone at the PC can use it then."
+  else
+    echo "Automatic sign-in needs Xubuntu's sign-in screen (lightdm), which isn't here. Skipped."
+  fi
+fi
+
 sudo tee /etc/systemd/system/myai.service >/dev/null <<EOF
 [Unit]
 Description=MyAI
@@ -93,6 +112,8 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
+sed "s/@USER@/$USER/" hardware/myai-hw.service | sudo tee /etc/systemd/system/myai-hw.service >/dev/null
+
 has_password() { node -e 'const f=process.argv[1]+"/auth.json",fs=require("fs");process.exit(fs.existsSync(f)&&JSON.parse(fs.readFileSync(f)).passwords[process.argv[2]]?0:1)' "$DATA" "$1"; }
 if [[ -t 0 ]]; then
   if ! has_password user; then
@@ -107,8 +128,9 @@ fi
 
 step "Starting"
 sudo systemctl daemon-reload
-sudo systemctl enable -q myai
+sudo systemctl enable -q myai myai-hw
 sudo systemctl restart myai
+sudo systemctl restart myai-hw || echo "Fan and light control did not start. See: journalctl -u myai-hw"
 for _ in $(seq 20); do
   if curl -fsS --cacert "$DATA/certs/ca.crt" https://localhost/ -o /dev/null 2>/dev/null; then ok=1; break; fi
   sleep 1

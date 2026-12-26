@@ -1,0 +1,27 @@
+[Unit]
+Description=MyAI fan and light control
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStartPre=-/usr/sbin/modprobe -q nct6775
+ExecStartPre=-/usr/sbin/modprobe -q it87
+ExecStartPre=-/usr/sbin/modprobe -q i2c-dev
+ExecStartPre=-/usr/sbin/modprobe -q i2c-piix4
+ExecStart=/usr/bin/python3 /opt/myai/hardware/myai_hw.py --user @USER@
+# Runs even after a crash, so fans are never left switched off.
+ExecStopPost=/usr/bin/python3 /opt/myai/hardware/myai_hw.py --release
+WatchdogSec=30
+Restart=always
+RestartSec=3
+RuntimeDirectory=myai-hw
+RuntimeDirectoryPreserve=yes
+StateDirectory=myai-hw
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -14,7 +14,7 @@ die() { printf '\n%s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -ne 0 ]] || die "Run this as your normal user, not root. It asks for sudo when needed."
 command -v apt-get >/dev/null || die "This installer is for Debian and systems based on it."
-command -v sudo >/dev/null && sudo -v || die "Your user can't use sudo yet. Run this, then restart the PC:
+sudo true || die "Your user can't use sudo yet. Run this, then restart the PC:
   su -c 'apt-get install -y sudo && /usr/sbin/usermod -aG sudo $USER'"
 
 step "Installing system packages"

@@ -169,3 +169,4 @@ dialog input { width: 100%; margin-bottom: 14px; }
   #folder { max-width: 140px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (pointer: fine) { #screen-keys { display: none; } }

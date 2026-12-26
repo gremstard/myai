@@ -258,8 +258,14 @@ function renderBar() {
   $('chat-title').disabled = agent;
   $('chat-delete').hidden = $('chat-pin').hidden = !chat || agent;
   $('chat-pin').textContent = chat?.pinned ? 'Unpin' : 'Pin';
-  $('composer').hidden = !chat;
-  if (!chat) { $('chat-status').textContent = ''; return; }
+  // With no chat open, sending a message starts one.
+  $('composer').hidden = !chat && agent;
+  if (!chat) {
+    $('chat-status').textContent = '';
+    $('stop').hidden = $('local-options').hidden = true;
+    $('text').placeholder = 'Message Claude';
+    return;
+  }
   const bridge = chat.kind === 'bridge';
   $('chat-status').textContent = bridge ? (agent ? 'You are replying as Claude' : chat.online ? 'Claude is connected' : 'Claude is away') : chat.running ? 'Working…' : '';
   $('stop').hidden = bridge || !chat.running;
@@ -282,7 +288,7 @@ function renderChat(keepScroll) {
   renderBar();
   if (!chat) {
     $('log').append(el('div', { className: 'empty' }, el('h2', { textContent: me.role === 'agent' ? 'Choose a chat to reply in' : 'What should Claude work on?' }),
-      el('p', { textContent: me.role === 'agent' ? 'Only connected chats are listed for this sign-in.' : 'Start a new chat, or open one from the list.' })));
+      el('p', { textContent: me.role === 'agent' ? 'Only connected chats are listed for this sign-in.' : 'Write a message to start a chat, or open one from the list.' })));
     return;
   }
   if (!chat.events.length) {
@@ -474,10 +480,16 @@ on('composer', 'submit', async (e) => {
   const text = $('text').value.trim();
   if ((!text && !attached.length) || $('send').disabled) return;
   $('send').disabled = true;
-  const id = chat.id;
   try {
+    const files = attached;
+    if (!chat) {
+      const made = await post('/api/chats', { kind: 'local' });
+      await loadChats();
+      await openChat(made.id);
+    }
+    const id = chat.id;
     if (me.role === 'agent') await post(`/api/bridge/${id}/say`, { text });
-    else await post(`/api/chats/${id}/send`, { text, files: attached });
+    else await post(`/api/chats/${id}/send`, { text, files });
     localStorage.removeItem(`draft:${id}`);
     if (chat?.id === id) { $('text').value = ''; attached = []; renderAttached(); grow(); }
   } finally { $('send').disabled = false; }
@@ -497,7 +509,7 @@ async function upload(list, dir) {
   return paths;
 }
 async function attach(list) {
-  const id = chat.id, paths = await upload(list);
+  const id = chat?.id, paths = await upload(list);
   if (chat?.id === id) { attached.push(...paths); renderAttached(); }
 }
 $('attach').addEventListener('click', () => $('attach-input').click());

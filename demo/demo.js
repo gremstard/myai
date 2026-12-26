@@ -1,8 +1,8 @@
 // A pretend PC. It answers the site's own requests with made-up data, so the
 // real interface can be tried without a server. Nothing here is saved or sent.
-// Some viewers block browser storage. Then keep it in memory instead.
+// Some viewers block browser storage, or quietly ignore it. Then keep it in memory instead.
 for (const name of ['localStorage', 'sessionStorage']) {
-  try { globalThis[name].setItem('test', '1'); globalThis[name].removeItem('test'); } catch {
+  try { globalThis[name].setItem('test', '1'); if (globalThis[name].getItem('test') !== '1') throw new Error('ignored'); globalThis[name].removeItem('test'); } catch {
     const kept = new Map();
     Object.defineProperty(globalThis, name, { configurable: true, value: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => { kept.set(k, String(v)); }, removeItem: (k) => { kept.delete(k); }, clear: () => kept.clear() } });
   }
@@ -200,7 +200,8 @@ async function answer(method, path, search, body, raw) {
   if (p[0] === 'system') return { host: 'myai', cpu: { name: 'AMD Ryzen 5 5500', cores: 12, use: 3 + Math.round(Math.random() * 6) }, memory: { used: 5.2e9, total: 32 * 2 ** 30 }, disk: { used: 214e9, total: 931e9 }, uptime: 274_320, gpu: { name: 'NVIDIA GeForce RTX 5060 Ti', use: 1, used: 412 * 2 ** 20, total: 16311 * 2 ** 20, temp: 38 } };
   return missing();
 }
-try { localStorage.getItem('chat') || localStorage.setItem('chat', 'c1'); } catch { /* fine */ }
+// Chats made in the demo are gone after a reload, so always begin with this one.
+localStorage.setItem('chat', 'c1');
 try { signedIn = !sessionStorage.getItem('out'); } catch { /* fine */ }
 
 const realFetch = globalThis.fetch;

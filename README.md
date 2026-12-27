@@ -81,7 +81,7 @@ Now open **Chats**, press **New chat**, and say hello. If Claude answers, everyt
 | The page doesn't load at all | On the PC: `systemctl status myai`, then `journalctl -u myai -n 50` |
 | The installer stopped with an error | Read its last lines, fix that, and run `./install.sh` again. Running it twice is safe |
 | Claude doesn't answer | Repeat step 5. Your plan's limit may also be used up |
-| No fans are listed | `sudo modprobe nct6775 && sudo systemctl restart myai-hw`. If that helps, make it permanent: `echo nct6775 \| sudo tee /etc/modules-load.d/myai-fans.conf` |
+| No fans are listed | Restart the PC once. If there are still none, Linux doesn't support this board's fan chip: set a silent fan curve in the BIOS instead |
 | You forgot a MyAI password | On the PC: `myai set-password user` |
 | You need a browser on the PC | `sudo snap install firefox` |
 

@@ -91,6 +91,7 @@ grep -ls cdrom /etc/apt/sources.list.d/*.sources | xargs -r -I{} sudo mv {} {}.d
 | `git clone` or the installer can't download | Check the internet with `ping -c 3 github.com`. Then run the same command again |
 | It still doesn't work | Restart the PC, then `cd ~/myai && git pull && ./install.sh`. Your chats and passwords are kept |
 | Claude doesn't answer | Repeat step 5. Your plan's limit may also be used up |
+| The PC went off by itself | `sudo tail -n 20 /var/lib/myai-hw/history` shows the temperatures and fans of the last minutes before it. If they look normal, suspect the power: a power strip, a cable or the power supply |
 | No fans are listed | Restart the PC once. If there are still none, Linux doesn't support this board's fan chip: set a silent fan curve in the BIOS instead |
 | You forgot a MyAI password | On the PC: `myai set-password user` |
 | You need a browser on the PC | `sudo snap install firefox` |

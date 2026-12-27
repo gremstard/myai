@@ -49,7 +49,7 @@ for f in $(grep -lE '^[^#]*(file:/+cdrom|cdrom:)' /etc/apt/sources.list /etc/apt
   esac
 done
 sudo apt-get update -q
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm build-essential python3 openssl curl ca-certificates git iproute2 avahi-daemon libnss-mdns x11vnc scrot
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm build-essential python3 openssl curl ca-certificates git iproute2 avahi-daemon libnss-mdns avahi-utils x11vnc scrot
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q openrgb || echo "OpenRGB could not be installed, so light control won't work. Everything else will."
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' || die "MyAI needs Node.js 20 or newer. This system has $(node -v)."
 
@@ -142,6 +142,28 @@ EOF
 
 sed "s/@USER@/$USER/" hardware/myai-hw.service | sudo tee /etc/systemd/system/myai-hw.service >/dev/null
 
+# Takes the name back if a network hiccup changes it to something like myai-2.local.
+sudo tee /etc/systemd/system/myai-name.service >/dev/null <<EOF
+[Unit]
+Description=Keep the network name $NAME
+After=avahi-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $APP/bin/keep-name.sh ${NAME%.local}
+EOF
+sudo tee /etc/systemd/system/myai-name.timer >/dev/null <<EOF
+[Unit]
+Description=Keep the network name $NAME
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target
+EOF
+
 has_password() { node -e 'const f=process.argv[1]+"/auth.json",fs=require("fs");process.exit(fs.existsSync(f)&&JSON.parse(fs.readFileSync(f)).passwords[process.argv[2]]?0:1)' "$DATA" "$1"; }
 if [[ -t 0 ]]; then
   if ! has_password user; then
@@ -156,7 +178,8 @@ fi
 
 step "Starting"
 sudo systemctl daemon-reload
-sudo systemctl enable -q myai myai-hw
+sudo systemctl enable -q myai myai-hw myai-name.timer
+sudo systemctl restart myai-name.timer
 sudo systemctl restart myai
 sudo systemctl restart myai-hw || echo "Fan and light control did not start. See: journalctl -u myai-hw"
 for _ in $(seq 20); do

@@ -106,6 +106,32 @@ case "$*" in *--list-devices*) printf "0: Board\\n  Type: Motherboard\\n  Modes:
         hw.Fans().release_all()  # what systemd runs after a crash
         self.assertEqual(self.pwm()[0], "5")
 
+    def test_release_survives_a_processor_that_refuses(self):
+        self.c.change({"fan": "off"})
+        os.chmod(os.path.join(ROOT, "boost"), 0o444)
+        argv, hw.sys.argv = hw.sys.argv, ["myai_hw.py", "--release"]
+        try:
+            hw.main()
+        finally:
+            hw.sys.argv = argv
+            os.unlink(os.path.join(ROOT, "boost"))
+        self.assertEqual(self.pwm()[0], "5")
+
+    def test_history(self):
+        path = os.path.join(ROOT, "STATE/history")
+        if os.path.exists(path):
+            os.unlink(path)
+        self.c.step()
+        self.c.step()  # nothing new, so nothing more is written
+        self.c.change({"fan": "off"})
+        with open(path) as f:
+            lines = f.read().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[1], r"fans=off cpu=40C rpm=900,900,900$")
+        for i in range(400):
+            hw.record(path, "x" * 60, keep=100)
+        self.assertLess(os.path.getsize(path), 100 * 125)
+
     def test_boost_is_off_only_while_quiet(self):
         self.c.change({"fan": "off"})
         self.assertEqual(get("boost"), "0")

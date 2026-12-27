@@ -22,6 +22,14 @@ sudo grep '"on": true' /var/lib/myai-hw/state.json
 sudo systemctl kill -s KILL myai-hw; sleep 6; systemctl is-active myai-hw
 openrgb --version || echo "OpenRGB is missing"
 
+# The record that explains a sudden power loss, and the network name coming back.
+sudo tail -2 /var/lib/myai-hw/history | grep 'fans='
+systemctl is-active myai-name.timer
+sudo avahi-set-host-name myai-2; sleep 3
+sudo systemctl start myai-name.service; sleep 3
+getent hosts myai.local
+busctl call org.freedesktop.Avahi / org.freedesktop.Avahi.Server GetHostName | grep '"myai"'
+
 # A website from a project: found, shown on its own port, and private.
 "${site[@]}" https://myai.local/api/projects -d '{"name":"ci-site"}' >/dev/null
 echo 'hello from a site' > "$HOME/myai-workspace/ci-site/index.html"

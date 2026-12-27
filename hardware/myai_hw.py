@@ -59,6 +59,23 @@ def save(path, data):
     os.replace(path + ".tmp", path)
 
 
+def record(path, line, keep=3000):
+    """Adds a line and makes sure it is really on the disk, in case the power goes."""
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > keep * 120:
+            with open(path) as f:
+                tail = f.readlines()[-keep // 2:]
+            with open(path + ".tmp", "w") as f:
+                f.writelines(tail)
+            os.replace(path + ".tmp", path)
+        with open(path, "a") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as err:
+        print(f"Could not write {path}: {err}", flush=True)
+
+
 def load(path):
     try:
         with open(path) as f:
@@ -247,6 +264,7 @@ class Control:
         self.fans, self.gpu, self.lights = Fans(), Nvidia(), Lights(self.state)
         self.lights_now = True
         self.boost = None
+        self.recorded = (0, None)
         self.lock = threading.RLock()
 
     def is_night(self, now=None):
@@ -317,10 +335,21 @@ class Control:
             # beaten by hand: drivers refuse very low speeds.
             self.gpu.set(percent if mode in SPEED else None)
             self.set_boost(mode not in ("off", "force-off"))
+            self.keep_record(mode)
             lights = self.state["lights"] and not (night and not self.override)
             if lights != self.lights_now:
                 self.lights_now = lights
                 threading.Thread(target=self.lights_job, args=(lights,), daemon=True).start()
+
+    def keep_record(self, mode):
+        """Every minute, and at once when the mode or a warning changes."""
+        then, what = self.recorded
+        if time.monotonic() - then < 60 and what == (mode, self.guard):
+            return
+        self.recorded = (time.monotonic(), (mode, self.guard))
+        temps = " ".join(f"{k}={t:.0f}C" for k, t in self.temps.items())
+        speeds = ",".join(str(f["rpm"]) for f in self.fans.find().values() if f["rpm"] is not None)
+        record(os.path.join(STATE, "history"), f"{time.strftime('%Y-%m-%d %H:%M:%S')} fans={mode} {temps} rpm={speeds or '-'}{' ' + self.guard if self.guard else ''}")
 
     def lights_job(self, on):
         self.lights.apply(on)
@@ -441,8 +470,11 @@ def main():
         gpu = Nvidia()
         gpu.manual = True
         gpu.set(None)
-        if number(BOOST) == 0:
-            write(BOOST, 1)
+        try:
+            if number(BOOST) == 0:
+                write(BOOST, 1)
+        except OSError as err:
+            print(f"The processor's speed setting could not be changed back: {err}", flush=True)
         return
     user = sys.argv[sys.argv.index("--user") + 1] if "--user" in sys.argv else None
     control = Control()

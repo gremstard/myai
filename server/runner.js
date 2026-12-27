@@ -68,11 +68,24 @@ export class Runner {
 
   state(chatId) {
     const run = this.live.get(chatId);
-    return { running: Boolean(run?.running), partial: run?.partial ?? '', waiting: run?.queue.map((x) => x.uuid) ?? [], background: run?.tasks ?? [] };
+    return { running: Boolean(run?.running), partial: run?.partial ?? '', waiting: run ? this.#unread(run).map((x) => x.uuid) : [], background: run?.tasks ?? [] };
   }
 
+  // Messages Claude hasn't read: those it reads at its next pause, then those that wait for the reply to end.
+  #unread(run) { return [...run.handed, ...run.queue]; }
+
   #waiting(chat, run) {
-    this.emit({ type: 'waiting', chat: chat.id, waiting: run.queue.map((x) => x.uuid) });
+    this.emit({ type: 'waiting', chat: chat.id, waiting: this.#unread(run).map((x) => x.uuid) });
+  }
+
+  // Claude reads a message now, so it moves below what was said and done while it waited.
+  #read(chat, run, { event }, after) {
+    const log = this.store.events(chat.id), rest = this.#unread(run).map((x) => x.event);
+    const moved = log.slice(log.indexOf(event) + 1).some((e) => !rest.includes(e));
+    event.after = after ?? null;
+    if (moved) this.store.move(chat, [event, ...rest]); else this.store.rewrite(chat);
+    if (moved) this.emit({ type: 'reload', chat: chat.id });
+    this.#waiting(chat, run);
   }
 
   #running(chat, run, on) {
@@ -90,32 +103,42 @@ export class Runner {
     run.idle.unref();
   }
 
-  // While Claude works, a message waits its turn, or with `now` interrupts the reply.
+  // While Claude works, a message waits for the reply to end. With `now`, Claude reads it at its
+  // next pause, such as when a command finishes. Nothing is cut off.
   send(chat, text, files = [], now = false) {
     const uuid = randomUUID();
     const prompt = files.length ? `${text}\n\nAttached files:\n${files.map((f) => `- ${f}`).join('\n')}` : text;
     const run = this.live.get(chat.id);
-    if (now && run?.running && !run.stopped) this.log(chat, { t: 'stopped', now: true });
-    const event = this.log(chat, { t: 'user', text, files, uuid, ...(!run?.running && { after: chat.last ?? null }) });
+    const event = this.log(chat, { t: 'user', text, files, uuid, ...(now && { now }), ...(!run?.running && { after: chat.last ?? null }) });
     const item = { uuid, prompt, event, now };
     if (run?.running) {
-      // Ahead of the ones that wait, behind others that interrupted.
+      if (now && !run.stopped) {
+        run.handed.push(item);
+        this.#waiting(chat, run);
+        run.inbox.push(this.#message(item, 'next'));
+        // Writing instead of answering a question is an answer too.
+        for (const request of [...run.pending.values()]) request.cancel('The user sent a message instead of answering this. It follows.');
+        return undefined;
+      }
       run.queue.splice(now ? run.queue.findLastIndex((x) => x.now) + 1 : run.queue.length, 0, item);
       if (run.stopped) run.resume = true;
-      else if (now) { run.resume = true; this.#interrupt(run); }
       return this.#waiting(chat, run);
     }
     this.#deliver(chat, run ?? this.#open(chat), item);
   }
 
   // Takes back a message Claude hasn't started on.
-  unsend(chat, uuid) {
+  async unsend(chat, uuid) {
     const run = this.live.get(chat.id);
-    const at = run?.queue.findIndex((x) => x.uuid === uuid) ?? -1;
-    if (at < 0) throw new HttpError(409, 'Claude already has that message.');
-    const [{ event }] = run.queue.splice(at, 1);
+    const late = () => new HttpError(409, 'Claude already has that message.');
+    if (run?.handed.some((x) => x.uuid === uuid) && !await run.stream?.cancelAsyncMessage?.(uuid)) throw late();
+    const list = [run?.handed, run?.queue].find((l) => l?.some((x) => x.uuid === uuid));
+    if (!list) throw late();
+    const [{ event }] = list.splice(list.findIndex((x) => x.uuid === uuid), 1);
     this.store.drop(chat, event);
     this.emit({ type: 'reload', chat: chat.id });
+    // The reply had ended, and only this message kept the chat busy.
+    if (run.between && !run.handed.length) this.#next(chat, run);
     return { text: event.text, files: event.files ?? [] };
   }
 
@@ -143,13 +166,16 @@ export class Runner {
     } catch { /* it keeps the start of the message as its name */ } finally { clearTimeout(timer); }
   }
 
-  #deliver(chat, run, { uuid, prompt, event }) {
+  #message({ uuid, prompt }, priority) {
+    return { type: 'user', uuid, message: { role: 'user', content: prompt }, parent_tool_use_id: null, ...(priority && { priority }) };
+  }
+
+  #deliver(chat, run, item) {
+    Object.assign(run, { stopped: false, resume: false, failed: false, spoke: false, between: false, partial: '' });
     // A queued message only now learns which reply it follows.
-    if (event.after === undefined) { event.after = chat.last ?? null; this.store.rewrite(chat); }
-    Object.assign(run, { stopped: false, resume: false, failed: false, spoke: false, partial: '' });
-    this.#waiting(chat, run);
+    if (item.event.after === undefined) this.#read(chat, run, item, chat.last); else this.#waiting(chat, run);
     this.#running(chat, run, true);
-    run.inbox.push({ type: 'user', uuid, message: { role: 'user', content: prompt }, parent_tool_use_id: null });
+    run.inbox.push(this.#message(item));
   }
 
   #options(chat, run) {
@@ -166,6 +192,8 @@ export class Runner {
       ...(chat.sessionId && { resume: chat.sessionId, ...(chat.resumeAt && { resumeSessionAt: chat.resumeAt }) }),
       thinking: { type: 'adaptive', display: 'summarized' },
       includePartialMessages: true,
+      // Tells us when Claude reads a message that was sent while it worked.
+      extraArgs: { 'replay-user-messages': null },
       settingSources: ['user', 'project', 'local'],
       mcpServers: { myai: this.#tools(chat, run) },
       // The last two ask the user themselves, in every mode.
@@ -228,7 +256,7 @@ export class Runner {
   }
 
   #open(chat) {
-    const run = { queue: [], pending: new Map(), tasks: [], partial: '', running: false, stopped: false, inbox: inbox(), abort: new AbortController() };
+    const run = { queue: [], handed: [], pending: new Map(), tasks: [], partial: '', running: false, stopped: false, inbox: inbox(), abort: new AbortController() };
     this.live.set(chat.id, run);
     this.#listen(chat, run);
     return run;
@@ -250,10 +278,11 @@ export class Runner {
       for (const request of [...run.pending.values()]) request.cancel();
       const current = this.live.get(chat.id) === run;
       if (current) this.live.delete(chat.id);
-      const next = (run.stopped && !run.resume) || run.closed ? undefined : run.queue.shift();
+      const left = this.#unread(run);
+      const next = (run.stopped && !run.resume) || run.closed ? undefined : left.shift();
       if (next && current) {
         const fresh = this.#open(chat);
-        fresh.queue = run.queue;
+        fresh.queue = left;
         this.#deliver(chat, fresh, next);
       } else if (run.running) this.emit({ type: 'state', chat: chat.id, running: false });
       if (run.tasks.length) this.emit({ type: 'background', chat: chat.id, tasks: [] });
@@ -266,7 +295,13 @@ export class Runner {
     // Claude can also start by itself, for example when a background command ends.
     if (!run.running && !run.stopped && (m.type === 'assistant' || m.type === 'stream_event') && !m.parent_tool_use_id) this.#running(chat, run, true);
 
-    if (m.type === 'system') this.#system(chat, run, m);
+    if (m.type === 'user' && m.isReplay) {
+      const at = run.handed.findIndex((x) => x.uuid === m.uuid);
+      if (at < 0) return;
+      const [item] = run.handed.splice(at, 1);
+      run.between = false;
+      this.#read(chat, run, item, run.tail ?? chat.last);
+    } else if (m.type === 'system') this.#system(chat, run, m);
     else if (m.type === 'stream_event' && !m.parent_tool_use_id) {
       const delta = m.event?.delta;
       if (m.event?.type === 'content_block_delta' && delta?.type === 'text_delta') {
@@ -278,7 +313,7 @@ export class Runner {
       run.partial = '';
     } else if (m.type === 'assistant') {
       const sub = Boolean(m.parent_tool_use_id);
-      if (m.uuid && !sub) chat.last = m.uuid;
+      if (m.uuid && !sub) { chat.last = m.uuid; run.tail = null; }
       for (const block of m.message.content) {
         if (block.type === 'thinking' && block.thinking?.trim() && !sub) {
           this.log(chat, { t: 'thinking', text: block.thinking });
@@ -291,6 +326,8 @@ export class Runner {
         }
       }
     } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
+      // A message read right after a command follows its result, not the request to run it.
+      if (m.uuid && !m.parent_tool_use_id) run.tail = m.uuid;
       for (const block of m.message.content) {
         if (block.type !== 'tool_result') continue;
         const images = this.#pictures(chat, block);
@@ -359,6 +396,14 @@ export class Runner {
     this.store.save(chat);
     this.#measure(chat, run);
     clearTimeout(run.force);
+    run.tail = null;
+    // Claude goes on by itself with a message it was already given.
+    if (run.handed.length && !run.stopped) { Object.assign(run, { between: true, failed: false, spoke: false }); return; }
+    this.#next(chat, run);
+  }
+
+  #next(chat, run) {
+    run.between = false;
     const next = run.stopped && !run.resume ? undefined : run.queue.shift();
     run.stopped = false;
     if (next) this.#deliver(chat, run, next); else this.#running(chat, run, false);
@@ -413,9 +458,9 @@ export class Runner {
         this.log(chat, { t: 'resolve', id, ...event });
         resolve(answer);
       };
-      const cancel = () => settle({ decision: 'cancelled' }, { behavior: 'deny', message: 'The user stopped this.' });
+      const cancel = (message = 'The user stopped this.') => settle({ decision: 'cancelled' }, { behavior: 'deny', message });
       run.pending.set(id, { tool: name, input, suggestions, settle, cancel });
-      signal?.addEventListener('abort', cancel, { once: true });
+      signal?.addEventListener('abort', () => cancel(), { once: true });
       this.log(chat, name === 'AskUserQuestion'
         ? { t: 'ask', id, questions: input.questions }
         : { t: 'perm', id, tool: name, input, canAlways: name !== 'ExitPlanMode' && Boolean(suggestions?.length) });
@@ -452,7 +497,7 @@ export class Runner {
   stop(chatId) {
     const run = this.live.get(chatId);
     if (!run?.running || run.stopped) return;
-    run.queue.length = 0;
+    run.queue.length = run.handed.length = 0;
     this.#waiting(this.store.get(chatId), run);
     this.log(this.store.get(chatId), { t: 'stopped' });
     this.#interrupt(run);
@@ -464,7 +509,7 @@ export class Runner {
     const force = () => run.abort.abort();
     if (!run.stream?.interrupt) return force();
     run.force = setTimeout(force, 8000);
-    run.stream.interrupt().catch(force);
+    run.stream.interrupt({ cancelQueued: true }).catch(force);
   }
 
   async stopTask(chatId, task) {
@@ -491,7 +536,8 @@ export class Runner {
     if (this.state(chat.id).running) throw new HttpError(409, 'Stop Claude first.');
     if (files && chat.sessionId) {
       const run = this.live.get(chat.id) ?? this.#open(chat);
-      const result = await run.stream?.rewindFiles(event.uuid);
+      const result = await run.stream?.rewindFiles(event.uuid).catch((err) => ({ error: err.message }));
+      if (!result?.canRewind && event.now) throw new HttpError(409, 'Claude read this in the middle of a reply, so there is no copy of the files from that moment. Go back to an earlier message, or only the conversation.');
       if (!result?.canRewind) throw new HttpError(409, `The files couldn't be restored. ${result?.error ?? ''}`.trim());
     }
     await this.close(chat.id);

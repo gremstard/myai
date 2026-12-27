@@ -23,10 +23,12 @@ async function* fakeQuery({ prompt, options }) {
     if (prompt.includes('\nfail\n')) throw new Error('Not logged in');
     return yield { type: 'result', subtype: 'success', is_error: false, result: `"About ${prompt.split('\n')[1]}."` };
   }
-  for await (const value of prompt) yield* fakeTurn(value, options);
+  const given = prompt[Symbol.asyncIterator]();
+  for (let x = await given.next(); !x.done; x = await given.next()) yield* fakeTurn(x.value, options, given);
 }
-async function* fakeTurn(value, options) {
+async function* fakeTurn(value, options, given) {
   const text = value.message.content;
+  yield { ...value, isReplay: true };
   turns.push({ text, options, uuid: value.uuid });
   yield { type: 'system', subtype: 'init', session_id: 'session-1' };
   if (text === 'fail') throw new Error('Not logged in');
@@ -36,6 +38,16 @@ async function* fakeTurn(value, options) {
     yield { type: 'assistant', error: 'authentication_failed', message: { content: [{ type: 'text', text: said }] } };
     yield { type: 'result', subtype: 'success', is_error: true, result: said };
     throw new Error(`Claude Code returned an error result: ${said}`);
+  }
+  if (text === 'long command') {
+    // The real one reads a message sent meanwhile right after the command's result.
+    yield { type: 'assistant', uuid: 'asked', message: { content: [{ type: 'tool_use', id: 't9', name: 'Bash', input: { command: 'sleep 9' } }] } };
+    const { value: sent } = await given.next();
+    assert.equal(sent.priority, 'next');
+    yield { type: 'user', uuid: 'result-9', message: { content: [{ type: 'tool_result', tool_use_id: 't9', content: 'finished' }] } };
+    yield { ...sent, isReplay: true };
+    yield { type: 'assistant', uuid: 'said-both', message: { content: [{ type: 'text', text: `read ${sent.message.content}` }] } };
+    return yield { type: 'result', subtype: 'success', is_error: false };
   }
   if (text === 'hang') await new Promise((_, no) => options.abortController.signal.addEventListener('abort', () => no(new Error('aborted'))));
   if (text === 'permission' || text === 'question') {
@@ -200,14 +212,30 @@ test('a picture of the screen needs a yes, unless you gave full access', async (
   await call(user, 'POST', `/api/chats/${id}/stop`);
 });
 
-test('a message can interrupt, and the waiting ones follow it', async () => {
+test('a message is read when the command finishes, and the waiting ones follow it', async () => {
   const id = await newChat();
-  await say(id, 'hang');
+  await say(id, 'long command');
+  await until(async () => (await events(id)).events.some((e) => e.t === 'tool'));
   await say(id, 'later');
   await call(user, 'POST', `/api/chats/${id}/send`, { text: 'now', now: true });
   const done = await until(async () => { const c = await events(id); return !c.running && c; });
-  assert.deepEqual(done.events.filter((e) => e.t === 'text').map((e) => e.text), ['echo now', 'echo later']);
-  assert.ok(!done.events.some((e) => e.t === 'error'));
+  assert.deepEqual(done.events.filter((e) => ['user', 'text', 'result', 'stopped', 'error'].includes(e.t)).map((e) => e.text),
+    ['long command', 'finished', 'now', 'read now', 'later', 'echo later', 'data']);
+  assert.equal(done.events.find((e) => e.text === 'now').after, 'result-9');
+  assert.deepEqual(done.events.map((e) => e.seq), done.events.map((e) => e.seq).toSorted((a, b) => a - b));
+  assert.deepEqual(done.waiting, []);
+});
+
+test('a message instead of an answer declines the question, and is read next', async () => {
+  const id = await newChat();
+  await say(id, 'permission');
+  await until(async () => (await events(id)).open.length);
+  await call(user, 'POST', `/api/chats/${id}/send`, { text: 'instead', now: true });
+  const done = await until(async () => { const c = await events(id); return !c.running && c; });
+  const said = done.events.filter((e) => e.t === 'text').map((e) => e.text);
+  assert.match(said[0], /sent a message instead/);
+  assert.equal(said.at(-1), 'echo instead');
+  assert.deepEqual(done.open, []);
   assert.deepEqual(done.waiting, []);
 });
 

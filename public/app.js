@@ -423,9 +423,10 @@ function renderBar() {
   $('chat-status').textContent = bridge ? (agent ? 'You are replying as Claude' : chat.online ? 'Claude is connected' : 'Claude is away') : '';
   const busy = !bridge && chat.running;
   $('stop').hidden = $('queue').hidden = !busy;
-  $('send').textContent = busy ? 'Send now' : 'Send';
-  $('send').title = busy ? 'Interrupts what Claude is doing' : '';
-  $('text').placeholder = agent ? 'Reply as Claude' : busy && KEYBOARD ? `Enter interrupts, ${MAC ? '⌘' : 'Ctrl+'}Enter queues` : 'Message Claude';
+  $('send').textContent = 'Send';
+  $('send').title = busy ? 'Claude reads it at the next pause, without stopping' : '';
+  $('queue').title = 'Claude reads it after this reply';
+  $('text').placeholder = agent ? 'Reply as Claude' : busy && KEYBOARD ? `Enter: at the next pause · ${MAC ? '⌘' : 'Ctrl+'}Enter: after this reply` : 'Message Claude';
 }
 
 const nearBottom = (room = 120) => $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight < room;
@@ -633,7 +634,7 @@ function userRow(e) {
     if (row.waits === waits) return;
     row.waits = waits;
     row.replaceChildren(...(waits
-      ? [el('span', { className: 'note', textContent: 'Waiting for its turn' }), el('button', { type: 'button', textContent: 'Cancel', onclick: () => unsend(e).catch((err) => toast(err.message)) })]
+      ? [el('span', { className: 'note', textContent: e.now ? 'Claude reads this at the next pause' : 'Waiting for this reply to end' }), el('button', { type: 'button', textContent: 'Cancel', onclick: () => unsend(e).catch((err) => toast(err.message)) })]
       : [el('button', { type: 'button', textContent: 'Edit', title: 'Go back to this message', onclick: () => goBack(e).catch((err) => toast(err.message)) })]));
   };
   row.fill();

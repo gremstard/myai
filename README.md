@@ -112,7 +112,7 @@ The installer turns off sleep so you can always reach the PC. To keep sleep on, 
 - **Changes.** See each edit, tap a line to leave a comment, then send your comments together. Undo a file, or commit. This uses Git, which new projects have from the start.
 - **Edit an old message** to go back to that point. You can also put the files back. That covers files Claude edited, not ones changed by commands it ran.
 - **What Claude is doing** is shown above the message box, with a timer. A step that hasn't finished is marked *running*.
-- **Keep typing while Claude works.** Enter (or *Send now*) interrupts Claude with your message. Cmd+Enter or Ctrl+Enter (or *Queue*) lets it wait its turn, and you can cancel it until then. Stop cancels them all.
+- **Keep typing while Claude works.** Enter (or *Send*) gives Claude your message at its next pause, such as when a command finishes, without cutting anything off. Cmd+Enter or Ctrl+Enter (or *Queue*) keeps it until the reply ends. You can cancel a message until Claude reads it. *Stop* ends the reply at once and cancels them all.
 - **Chat names** are written by Claude from your first message. Click the name, or the pencil in the list, to change it.
 - **Seeing the PC's screen.** Claude can ask to look at the desktop, and you get the same picture in the chat. Everything visible goes to Claude, so it asks first, except in *Full access*.
 - **Administrator commands.** When something needs root, Claude shows you the exact command and why. It runs only if you type the PC's password, every time and in every mode. The password isn't saved. Read the command first: it can change anything on the PC, and Stop doesn't end one that has started.

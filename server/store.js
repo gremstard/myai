@@ -76,6 +76,16 @@ export class Store {
     this.save(chat);
   }
 
+  // Moves events to the end, in the order given, with new numbers.
+  move(chat, events) {
+    const log = this.events(chat.id).filter((e) => !events.includes(e));
+    let seq = Math.max(chat.seq ?? 0, this.events(chat.id).at(-1)?.seq ?? 0);
+    for (const e of events) { seq += 1; e.seq = seq; log.push(e); }
+    chat.seq = seq;
+    this.logs.set(chat.id, log);
+    this.rewrite(chat);
+  }
+
   // Drops event `seq` and everything after it. Numbers are never used twice.
   truncate(chat, seq) {
     const log = this.events(chat.id);

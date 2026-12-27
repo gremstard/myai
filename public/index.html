@@ -87,6 +87,7 @@
           </span>
           <span class="grow"></span>
           <button type="button" id="stop" hidden>Stop</button>
+          <button type="button" id="queue" title="Send when Claude has finished (⌘ or Ctrl + Enter)" hidden>Queue</button>
           <button class="primary" id="send">Send</button>
         </div>
       </form>
@@ -147,7 +148,7 @@
 
     <section id="tab-system" hidden>
       <header class="bar"><button class="icon phone menu" aria-label="Open menu">☰</button><strong id="sys-host"></strong><span class="grow"></span><button id="notify">Turn on notifications</button><button id="instructions">Claude's instructions</button></header>
-      <div id="scroll"><div id="system"></div><form id="hardware" hidden></form></div>
+      <div id="scroll"><div id="system"></div><div id="update"></div><form id="hardware" hidden></form></div>
     </section>
   </main>
 </div>

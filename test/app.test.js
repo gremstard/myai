@@ -6,6 +6,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { after, before, test } from 'node:test';
+import { Admin } from '../server/admin.js';
 import { createApp } from '../server/app.js';
 
 const BIN = new URL('../bin/myai.js', import.meta.url).pathname.replaceAll('%20', ' ');
@@ -70,7 +71,13 @@ const env = { ...process.env, MYAI_CLIENT: join(root, 'client.json') };
 const cli = (...args) => new Promise((resolve) => { execFile(process.execPath, [BIN, ...args], { env }, (err, out, errOut) => resolve({ code: err?.code ?? 0, out: out.trim(), err: errOut })); });
 
 before(async () => {
-  app = createApp({ dataDir: join(root, 'data'), home, query: fakeQuery, secure: false });
+  // Stands in for sudo: checks the password, then runs the command as this user.
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'sudo'), `#!/bin/sh\n[ "$1 $2 $3" = "-k -S --" ] || exit 9\nshift 3\nIFS= read -r pw\n[ "$pw" = "pc's \\$pass word" ] || { echo "Sorry, try again." >&2; exit 1; }\nexec "$@"\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'timeout'), '#!/bin/sh\nshift 3\nexec "$@"\n', { mode: 0o755 });
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  app = createApp({ dataDir: join(root, 'data'), home, query: fakeQuery, secure: false, admin: new Admin({ app: join(root, 'opt'), state: join(root, 'state') }), capture: async () => Buffer.from('a picture') });
   await app.auth.setPassword('user', USER);
   await app.auth.setPassword('agent', AGENT);
   server = http.createServer(app.handler);
@@ -144,6 +151,83 @@ test('a name you choose stays, and a failed naming keeps the first line', async 
   await until(async () => !(await events(named)).running && !(await events(failed)).running);
   assert.equal((await events(named)).title, 'Mine');
   assert.equal((await events(failed)).title, 'fail');
+});
+
+// Calls one of the tools MyAI gives Claude, the way Claude Code would.
+const useTool = (options, name, input) => options.mcpServers.myai.instance._registeredTools[name].handler(input, {});
+const PC = 'pc\'s $pass word';
+
+test('an administrator command runs only with the right password, which is never kept', async () => {
+  const id = await newChat({ mode: 'bypassPermissions' });
+  await say(id, 'permission');
+  const first = await until(async () => { const c = await events(id); return c.open.length && c; });
+  const { options } = turns.findLast((t) => t.text === 'permission');
+  const mark = join(root, 'ran');
+  const result = useTool(options, 'run_as_admin', { command: `cat; echo "a  b" >> '${mark}'; echo oops >&2; exit 3`, reason: 'test' });
+  const card = await until(async () => (await events(id)).events.find((e) => e.t === 'perm' && e.tool === 'mcp__myai__run_as_admin'));
+  const reply = (body) => call(user, 'POST', `/api/chats/${id}/resolve`, { id: card.id, decision: 'allow', ...body });
+  assert.equal((await call(agent, 'POST', `/api/chats/${id}/resolve`, { id: card.id, decision: 'allow', password: PC })).status, 403);
+  for (const password of [undefined, '', 'wrong', `${PC}\nx`]) assert.equal((await reply({ password })).status, 400);
+  assert.ok((await events(id)).open.includes(card.id), 'a wrong password leaves it open');
+  assert.ok(!existsSync(mark));
+  assert.equal((await reply({ password: PC })).status, 200);
+  // "cat" finds nothing to read, so the password can't end up in the output.
+  assert.deepEqual(await result, { isError: true, content: [{ type: 'text', text: 'oops\nIt ended with code 3.' }] });
+  assert.equal(readFileSync(mark, 'utf8'), 'a  b\n');
+  assert.ok(!JSON.stringify(await events(id)).includes('$pass'));
+
+  const refused = useTool(options, 'run_as_admin', { command: 'true', reason: 'test' });
+  const second = await until(async () => (await events(id)).open.find((x) => x !== first.open[0]));
+  await call(user, 'POST', `/api/chats/${id}/resolve`, { id: second, decision: 'deny', message: 'not now' });
+  assert.equal((await refused).content[0].text, 'not now');
+  assert.match((await useTool(options, 'run_as_admin', { command: 'echo a\u202eb', reason: 'x' })).content[0].text, /invisible/);
+  await call(user, 'POST', `/api/chats/${id}/stop`);
+});
+
+test('a picture of the screen needs a yes, unless you gave full access', async () => {
+  const id = await newChat();
+  await say(id, 'hang');
+  const { options } = await until(() => turns.at(-1).text === 'hang' && turns.at(-1));
+  const look = () => useTool(options, 'see_screen', {});
+  const answer = async (decision) => { const [open] = await until(async () => { const c = await events(id); return c.open.length && c.open; }); await call(user, 'POST', `/api/chats/${id}/resolve`, { id: open, decision }); };
+  const no = look();
+  await answer('deny');
+  assert.equal((await no).isError, true);
+  const yes = look();
+  await answer('always');
+  assert.equal(Buffer.from((await yes).content[0].data, 'base64').toString(), 'a picture');
+  assert.equal((await look()).content[0].type, 'image', 'allowed for the rest of the chat');
+  await call(user, 'POST', `/api/chats/${id}/stop`);
+});
+
+test('a message can interrupt, and the waiting ones follow it', async () => {
+  const id = await newChat();
+  await say(id, 'hang');
+  await say(id, 'later');
+  await call(user, 'POST', `/api/chats/${id}/send`, { text: 'now', now: true });
+  const done = await until(async () => { const c = await events(id); return !c.running && c; });
+  assert.deepEqual(done.events.filter((e) => e.t === 'text').map((e) => e.text), ['echo now', 'echo later']);
+  assert.ok(!done.events.some((e) => e.t === 'error'));
+  assert.deepEqual(done.waiting, []);
+});
+
+test('updates are listed, and starting one needs the password', async () => {
+  assert.equal((await call(user, 'GET', '/api/update')).status, 409);
+  const git = (cwd, ...args) => new Promise((ok, no) => { execFile('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], (err, out) => (err ? no(err) : ok(out.trim()))); });
+  const from = join(root, 'from'), copy = join(root, 'copy');
+  mkdirSync(from);
+  await git(from, 'init', '-q', '-b', 'main');
+  await git(from, 'commit', '-q', '--allow-empty', '-m', 'one');
+  await git(root, 'clone', '-q', from, copy);
+  mkdirSync(join(root, 'opt'));
+  writeFileSync(join(root, 'opt/SOURCE'), copy);
+  writeFileSync(join(root, 'opt/VERSION'), await git(copy, 'rev-parse', 'HEAD'));
+  assert.deepEqual((await call(user, 'GET', '/api/update')).body.changes, []);
+  await git(from, 'commit', '-q', '--allow-empty', '-m', 'two');
+  assert.deepEqual((await call(user, 'GET', '/api/update')).body.changes, ['two']);
+  assert.equal((await call(user, 'POST', '/api/update', { password: 'wrong' })).status, 400);
+  assert.equal((await call(agent, 'POST', '/api/update', { password: PC })).status, 403);
+  assert.equal((await call(user, 'GET', '/api/update/progress')).body.state, 'none');
 });
 
 test('a waiting message can be taken back', async () => {

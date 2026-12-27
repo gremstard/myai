@@ -51,12 +51,14 @@ const on = (id, event, fn) => $(id).addEventListener(event, async (e) => {
 });
 
 // One dialog for prompts, confirmations and picking from a list.
-function ask({ title, text = '', value, ok = 'OK', danger, choices }) {
+function ask({ title, text = '', value, ok = 'OK', danger, choices, secret }) {
   const d = $('dialog'), input = d.querySelector('input'), okButton = d.querySelector('[value=ok]');
   d.querySelector('h2').textContent = title;
   d.querySelector('p').textContent = text;
   d.querySelector('p').hidden = !text;
   input.hidden = value === undefined;
+  input.type = secret ? 'password' : 'text';
+  input.autocomplete = 'off';
   input.value = value ?? '';
   okButton.textContent = ok;
   okButton.hidden = Boolean(choices);
@@ -68,8 +70,10 @@ function ask({ title, text = '', value, ok = 'OK', danger, choices }) {
   if (value !== undefined) input.select();
   return new Promise((resolve) => {
     d.addEventListener('close', () => {
+      const typed = secret ? input.value : input.value.trim();
+      if (secret) input.value = '';
       if (!d.returnValue) resolve(null);
-      else resolve(choices ? d.returnValue : value === undefined ? true : input.value.trim());
+      else resolve(choices ? d.returnValue : value === undefined ? true : typed);
     }, { once: true });
   });
 }
@@ -327,7 +331,7 @@ document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('cli
     if (tab === 'files' && !folder) await openFolder(localStorage.getItem('folder') || me.workspace).catch(() => openFolder(me.home));
     if (tab === 'terminal') await loadTerminals();
     if (tab === 'screen') await connectScreen();
-    if (tab === 'system') await Promise.all([loadSystem(), loadHardware()]);
+    if (tab === 'system') await Promise.all([loadSystem(), loadHardware(), drawUpdate()]);
   } catch (err) { toast(err.message); }
 }));
 document.querySelectorAll('.menu').forEach((b) => b.addEventListener('click', () => $('side').classList.add('open')));
@@ -355,7 +359,7 @@ function renderList() {
     const button = el('button', { onclick: () => { openTab('chat'); openChat(c.id).catch((err) => toast(err.message)); } },
       el('span', { className: 'name', textContent: c.title }), tag === 'working' ? el('span', { className: 'spin', role: 'img', ariaLabel: 'Claude is working' }) : tag && el('span', { className: 'tag', textContent: tag }));
     if (c.id === chat?.id) button.setAttribute('aria-current', 'true');
-    return el('li', {}, button);
+    return el('li', {}, button, me.role === 'user' && el('button', { className: 'icon rename', textContent: '✎', title: 'Rename', ariaLabel: `Rename ${c.title}`, onclick: () => rename(c).catch((err) => toast(err.message)) }));
   }));
 }
 
@@ -384,6 +388,8 @@ async function openChat(id, keepScroll) {
   renderList();
 }
 
+// On phones, Enter makes a new line, as people expect there.
+const KEYBOARD = matchMedia('(pointer: fine)').matches, MAC = /Mac/.test(navigator.platform);
 function renderBar() {
   const agent = me.role === 'agent';
   $('chat-title').textContent = chat?.title ?? '';
@@ -409,13 +415,17 @@ function renderBar() {
   $('chat-tasks').textContent = `${chat?.background?.length} in background`;
   if (!chat) {
     $('chat-status').textContent = '';
-    $('stop').hidden = true;
+    $('stop').hidden = $('queue').hidden = true;
+    $('send').textContent = 'Send';
     $('text').placeholder = 'Message Claude';
     return;
   }
   $('chat-status').textContent = bridge ? (agent ? 'You are replying as Claude' : chat.online ? 'Claude is connected' : 'Claude is away') : '';
-  $('stop').hidden = bridge || !chat.running;
-  $('text').placeholder = agent ? 'Reply as Claude' : 'Message Claude';
+  const busy = !bridge && chat.running;
+  $('stop').hidden = $('queue').hidden = !busy;
+  $('send').textContent = busy ? 'Send now' : 'Send';
+  $('send').title = busy ? 'Interrupts what Claude is doing' : '';
+  $('text').placeholder = agent ? 'Reply as Claude' : busy && KEYBOARD ? `Enter interrupts, ${MAC ? '⌘' : 'Ctrl+'}Enter queues` : 'Message Claude';
 }
 
 const nearBottom = (room = 120) => $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight < room;
@@ -492,7 +502,8 @@ function doing({ name, input }) {
   if (/^(Grep|Glob)$/.test(name)) return `Searching for ${what}`;
   if (/^Web/.test(name)) return `Looking on the web: ${what}`;
   if (/^(Agent|Task)$/.test(name)) return `A helper is working: ${input.description || what}`;
-  return `Using ${name.replace(/^mcp__(.+?)__/, '$1: ')}`;
+  if (name.endsWith('run_as_admin')) return `Running as administrator: ${input.reason || what}`;
+  return `Using ${toolName(name)}`;
 }
 // Steps that have started and not finished, in this turn only.
 function unfinished() {
@@ -605,6 +616,7 @@ function drawPartial() {
   });
 }
 
+const toolName = (name) => ({ mcp__myai__see_screen: 'Look at the screen', mcp__myai__run_as_admin: 'Administrator' }[name] ?? name.replace(/^mcp__(.+?)__/, '$1: '));
 function summary(input = {}) {
   if (input.command && input.description) return input.description;
   const v = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.query ?? input.description ?? '';
@@ -679,7 +691,7 @@ function drawEvent(e) {
     log.append(el('div', { className: 'error', textContent: e.text }));
     if (/log ?in|authenticat|api key|credential/i.test(e.text)) log.append(el('p', { className: 'note', textContent: 'Claude may need to sign in on this PC. Open the Terminal tab, run “claude”, and follow the steps. Then send your message again.' }));
   } else if (e.t === 'stopped') {
-    log.append(el('p', { className: 'note', textContent: 'You stopped Claude.' }));
+    log.append(el('p', { className: 'note', textContent: e.now ? 'You interrupted Claude.' : 'You stopped Claude.' }));
   }
 }
 
@@ -690,7 +702,7 @@ function toolRow({ id, name, input }) {
   const lines = name === 'Write' ? compare('', input.content ?? '') : name === 'Edit' ? compare(input.old_string ?? '', input.new_string ?? '')
     : name === 'MultiEdit' ? (input.edits ?? []).flatMap((x) => [...compare(x.old_string, x.new_string), ['@', '']]) : null;
   const [plus, minus] = lines ? count(lines) : [];
-  const node = el('details', { className: 'tool' }, el('summary', {}, `${name.replace(/^mcp__(.+?)__/, '$1: ')} `, el('code', { textContent: summary(input) }),
+  const node = el('details', { className: 'tool' }, el('summary', {}, `${toolName(name)} `, el('code', { textContent: summary(input) }),
     lines && el('span', { className: 'plus', textContent: `+${plus}` }), minus > 0 && el('span', { className: 'minus', textContent: `−${minus}` })));
   if (file && me.role === 'user') node.append(el('div', { className: 'row pad' }, el('button', { type: 'button', textContent: 'Open file', onclick: async () => { const hit = await check(file); if (hit) openPath(hit); else toast('That file is gone.'); } })));
   node.append(lines ? drawLines(el, lines) : el('pre', { textContent: details(input) }));
@@ -738,18 +750,33 @@ async function resolve(node, id, body) {
   }
 }
 
+const refuse = (node, e) => el('button', { type: 'button', textContent: 'Don\'t allow', onclick: async () => {
+  const message = await ask({ title: 'Don\'t allow', text: 'You can tell Claude what to do instead.', value: '', ok: 'Don\'t allow' });
+  if (message !== null) resolve(node, e.id, { decision: 'deny', message });
+} });
+function drawAdmin(node, e) {
+  node.append(el('h3', { textContent: 'Claude wants to run this as administrator' }), el('p', { textContent: `Claude says: ${e.input.reason}` }), el('pre', { textContent: e.input.command }));
+  if (me.role !== 'user') return;
+  const password = el('input', { type: 'password', placeholder: 'This PC\'s password', ariaLabel: 'This PC\'s password', autocomplete: 'off', required: true });
+  node.append(el('form', { className: 'row', onsubmit: async (ev) => {
+    ev.preventDefault();
+    const typed = password.value;
+    password.value = '';
+    await resolve(node, e.id, { decision: 'allow', password: typed });
+  } }, password, el('button', { className: 'primary', textContent: 'Run' }), refuse(node, e)),
+  el('p', { className: 'note', textContent: 'It can change anything on the PC, so only run it if you understand it. Your password is used once and not saved. Stop doesn\'t end a command that has started.' }));
+}
 function drawPermission(node, e) {
   const names = { Bash: 'Claude wants to run a command', Write: 'Claude wants to write a file', Edit: 'Claude wants to edit a file', WebFetch: 'Claude wants to open a web page', ExitPlanMode: 'Claude finished a plan' };
+  if (e.tool === 'mcp__myai__run_as_admin') return drawAdmin(node, e);
+  if (e.tool === 'mcp__myai__see_screen') node.append(el('h3', { textContent: 'Claude wants to see the PC\'s screen' }), el('p', { textContent: 'Everything visible on it goes to Claude, including open messages. You\'ll see the picture here too.' }));
   const plan = e.tool === 'ExitPlanMode' && e.input.plan;
-  node.append(el('h3', { textContent: names[e.tool] ?? `Claude wants to use ${e.tool}` }), plan ? markdown(plan) : el('pre', { textContent: details(e.input) }));
+  if (!e.tool.endsWith('see_screen')) node.append(el('h3', { textContent: names[e.tool] ?? `Claude wants to use ${e.tool}` }), plan ? markdown(plan) : el('pre', { textContent: details(e.input) }));
   if (me.role !== 'user') return;
   node.append(el('div', { className: 'row' },
     el('button', { className: 'primary', textContent: e.tool === 'ExitPlanMode' ? 'Start building' : 'Allow', onclick: () => resolve(node, e.id, { decision: 'allow' }) }),
-    e.canAlways && el('button', { textContent: 'Always allow', onclick: () => resolve(node, e.id, { decision: 'always' }) }),
-    el('button', { textContent: 'Don\'t allow', onclick: async () => {
-      const message = await ask({ title: 'Don\'t allow', text: 'You can tell Claude what to do instead.', value: '', ok: 'Don\'t allow' });
-      if (message !== null) resolve(node, e.id, { decision: 'deny', message });
-    } })));
+    e.canAlways && el('button', { textContent: e.tool.endsWith('see_screen') ? 'Allow in this chat' : 'Always allow', onclick: () => resolve(node, e.id, { decision: 'always' }) }),
+    refuse(node, e)));
 }
 
 function drawQuestions(node, e) {
@@ -784,7 +811,7 @@ function drawResolved(node, request, e) {
   if (request?.t === 'ask') {
     node.replaceChildren(...(e.answers ? Object.entries(e.answers).map(([k, v]) => el('div', {}, `${k} `, el('strong', { textContent: v }))) : [e.decision === 'deny' ? 'Skipped' : what]));
   } else {
-    node.replaceChildren(`${what}: ${request?.tool ?? ''} `, el('code', { textContent: summary(request?.input) }), e.message ? el('div', { textContent: e.message }) : '');
+    node.replaceChildren(`${what}: ${toolName(request?.tool ?? '')} `, el('code', { textContent: summary(request?.input) }), e.message ? el('div', { textContent: e.message }) : '');
   }
 }
 
@@ -811,10 +838,11 @@ async function connectClaude() {
   await loadChats();
   await openChat(made.id);
 }
-on('chat-title', 'click', async () => {
-  const title = await ask({ title: 'Rename chat', value: chat.title, ok: 'Rename' });
-  if (title) await api(`/api/chats/${chat.id}`, { method: 'PATCH', body: { title } });
-});
+async function rename({ id, title: value }) {
+  const title = await ask({ title: 'Rename chat', value, ok: 'Rename' });
+  if (title) await api(`/api/chats/${id}`, { method: 'PATCH', body: { title } });
+}
+on('chat-title', 'click', () => rename(chat));
 on('chat-delete', 'click', async () => {
   if (await ask({ title: 'Delete this chat?', text: 'The conversation is removed for good. Files Claude made stay where they are.', ok: 'Delete', danger: true })) {
     localStorage.removeItem(`draft:${chat.id}`);
@@ -904,11 +932,19 @@ $('text').addEventListener('keydown', (e) => {
   drawHints();
 });
 $('text').addEventListener('keydown', (e) => {
-  // On phones, Enter makes a new line, as people expect there.
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer: fine)').matches) { e.preventDefault(); $('composer').requestSubmit(); }
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+  const wait = e.metaKey || e.ctrlKey;
+  if (!wait && !KEYBOARD) return;
+  e.preventDefault();
+  submit(!wait);
 });
+on('queue', 'click', () => submit(false));
+let interrupt = true;
+function submit(now) { interrupt = now; $('composer').requestSubmit(); }
 on('composer', 'submit', async (e) => {
   e.preventDefault();
+  const now = interrupt;
+  interrupt = true;
   const text = $('text').value.trim();
   if ((!text && !attached.length) || $('send').disabled) return;
   $('send').disabled = true;
@@ -924,7 +960,7 @@ on('composer', 'submit', async (e) => {
     }
     const id = chat.id;
     if (me.role === 'agent') await post(`/api/bridge/${id}/say`, { text });
-    else await post(`/api/chats/${id}/send`, { text, files });
+    else await post(`/api/chats/${id}/send`, { text, files, now });
     localStorage.removeItem(`draft:${id}`);
     if (chat?.id === id) { $('text').value = ''; attached = []; renderAttached(); grow(); }
   } finally { $('send').disabled = false; }
@@ -1277,6 +1313,44 @@ const FAN = {
   'force-off': ['Force off', 'Fans stay stopped until a part gets close to its limit (85 °C). Then they come back until it cools.'],
 };
 let hardwareBusy = false;
+// ---------- updating MyAI ----------
+
+let updating = false;
+function drawUpdate(...parts) {
+  if (updating && !parts.length) return;
+  $('update').replaceChildren(el('h2', { textContent: 'MyAI' }), ...(parts.length ? parts : [el('button', { type: 'button', textContent: 'Check for updates', onclick: () => findUpdate().catch((err) => { drawUpdate(); toast(err.message); }) })]));
+}
+async function findUpdate() {
+  drawUpdate(el('p', { className: 'note', textContent: 'Looking for updates…' }));
+  const { changes, version } = await api('/api/update');
+  if (!changes.length) return drawUpdate(el('p', { className: 'note', textContent: `You have the newest version (${version}).` }));
+  drawUpdate(el('p', { textContent: 'What\'s new:' }), el('ul', {}, ...changes.map((c) => el('li', { textContent: c }))), el('button', { type: 'button', className: 'primary', textContent: 'Update', onclick: () => update().catch((err) => toast(err.message)) }));
+}
+async function update() {
+  const busy = chats.filter((c) => c.kind !== 'bridge' && c.running).length;
+  const password = await ask({ title: 'Update MyAI?', text: `MyAI restarts, which ends open terminals and websites Claude is running.${busy ? ` Claude is working in ${busy === 1 ? 'a chat' : `${busy} chats`} and will be cut off.` : ''} Type this PC's password, the one for signing in to Xubuntu.`, value: '', secret: true, ok: 'Update' });
+  if (!password) return;
+  await followUpdate(await post('/api/update', { password }));
+}
+async function followUpdate({ at }) {
+  updating = true;
+  const began = Date.now();
+  try {
+    for (;;) {
+      // While MyAI restarts there is no answer, which is fine.
+      const p = await api('/api/update/progress').catch((err) => ({ state: err.status === 401 ? 'out' : 'away' }));
+      if (p.state === 'out') return;
+      if (p.at < at) p.state = 'running'; // still the previous update's result
+      if (p.state === 'done') { sessionStorage.setItem('updated', '1'); return location.reload(); }
+      if (p.state === 'failed') return drawUpdate(el('p', { className: 'warn', textContent: `The update didn't finish. ${p.why ?? ''}` }), el('pre', { textContent: p.log ?? '' }), el('button', { type: 'button', textContent: 'Check again', onclick: () => findUpdate().catch((err) => toast(err.message)) }));
+      if (Date.now() - began > 30 * 60_000) return drawUpdate(el('p', { className: 'warn', textContent: 'This is taking too long. On the PC, see: /var/lib/myai-update/log' }));
+      drawUpdate(el('p', { className: 'row' }, el('span', { className: 'spin' }), p.state === 'away' ? 'MyAI is restarting…' : 'Updating. This can take a few minutes.'), p.log && el('pre', { textContent: p.log }));
+      await new Promise((r) => { setTimeout(r, 2500); });
+    }
+  } finally { updating = false; }
+}
+if (sessionStorage.getItem('updated')) { sessionStorage.removeItem('updated'); toast('MyAI is up to date.'); }
+
 async function loadHardware(change) {
   if (change) hardwareBusy = true;
   let h;

@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { Admin } from './admin.js';
 import { HttpError } from './http.js';
 import { openRequests } from './store.js';
 
@@ -41,8 +42,8 @@ function inbox() {
 }
 
 export class Runner {
-  constructor({ store, emit, query, workspace, dataDir, show }) {
-    Object.assign(this, { store, emit, query, workspace, show });
+  constructor({ store, emit, query, workspace, dataDir, show, admin, capture }) {
+    Object.assign(this, { store, emit, query, workspace, show, admin, capture });
     this.live = new Map();
     this.media = join(dataDir, 'media');
     this.cache = join(dataDir, 'claude.json');
@@ -89,14 +90,19 @@ export class Runner {
     run.idle.unref();
   }
 
-  send(chat, text, files = []) {
+  // While Claude works, a message waits its turn, or with `now` interrupts the reply.
+  send(chat, text, files = [], now = false) {
     const uuid = randomUUID();
     const prompt = files.length ? `${text}\n\nAttached files:\n${files.map((f) => `- ${f}`).join('\n')}` : text;
     const run = this.live.get(chat.id);
+    if (now && run?.running && !run.stopped) this.log(chat, { t: 'stopped', now: true });
     const event = this.log(chat, { t: 'user', text, files, uuid, ...(!run?.running && { after: chat.last ?? null }) });
-    const item = { uuid, prompt, event };
+    const item = { uuid, prompt, event, now };
     if (run?.running) {
-      run.queue.push(item);
+      // Ahead of the ones that wait, behind others that interrupted.
+      run.queue.splice(now ? run.queue.findLastIndex((x) => x.now) + 1 : run.queue.length, 0, item);
+      if (run.stopped) run.resume = true;
+      else if (now) { run.resume = true; this.#interrupt(run); }
       return this.#waiting(chat, run);
     }
     this.#deliver(chat, run ?? this.#open(chat), item);
@@ -140,7 +146,7 @@ export class Runner {
   #deliver(chat, run, { uuid, prompt, event }) {
     // A queued message only now learns which reply it follows.
     if (event.after === undefined) { event.after = chat.last ?? null; this.store.rewrite(chat); }
-    Object.assign(run, { stopped: false, failed: false, spoke: false, partial: '' });
+    Object.assign(run, { stopped: false, resume: false, failed: false, spoke: false, partial: '' });
     this.#waiting(chat, run);
     this.#running(chat, run, true);
     run.inbox.push({ type: 'user', uuid, message: { role: 'user', content: prompt }, parent_tool_use_id: null });
@@ -161,8 +167,9 @@ export class Runner {
       thinking: { type: 'adaptive', display: 'summarized' },
       includePartialMessages: true,
       settingSources: ['user', 'project', 'local'],
-      mcpServers: { myai: this.#tools(chat) },
-      allowedTools: ['mcp__myai__show_file', 'mcp__myai__open_site'],
+      mcpServers: { myai: this.#tools(chat, run) },
+      // The last two ask the user themselves, in every mode.
+      allowedTools: ['mcp__myai__show_file', 'mcp__myai__open_site', 'mcp__myai__see_screen', 'mcp__myai__run_as_admin'],
       systemPrompt: {
         type: 'preset',
         preset: 'claude_code',
@@ -170,13 +177,16 @@ export class Runner {
           + 'Replies are shown as Markdown, and file paths you mention become links they can open. '
           + 'When you make or find an image, video, PDF or page they should see, call show_file. '
           + 'To show a website, start its dev server with Bash in the background (it keeps running after you reply), wait until it answers, then call open_site with its port. '
-          + 'A plain HTML page needs no server: call open_site with its path.',
+          + 'A plain HTML page needs no server: call open_site with its path. '
+          + 'To see what is on this PC\'s own desktop, call see_screen. '
+          + 'You can\'t type a password, so for anything that needs root don\'t use sudo in Bash: call run_as_admin, and the user approves it with their password. '
+          + 'Never update or restart MyAI yourself, because that ends this chat: tell the user to press Update in the System tab.',
       },
       canUseTool: (name, input, info) => this.#request(chat, run, name, input, info),
     };
   }
 
-  #tools(chat) {
+  #tools(chat, run) {
     const answer = async (fn) => {
       try {
         const event = await fn();
@@ -187,11 +197,33 @@ export class Runner {
       }
     };
     const cwd = () => chat.cwd || this.workspace;
+    const no = (text) => ({ isError: true, content: [{ type: 'text', text: text || 'The user said no.' }] });
     return createSdkMcpServer({ name: 'myai', version: '1.0.0', tools: [
       tool('show_file', 'Show the user a file from this PC, such as an image, video, PDF or document, right in the chat.', { path: z.string().describe('Full path') },
         ({ path }) => answer(() => this.show.file(cwd(), path)), { alwaysLoad: true }),
       tool('open_site', 'Open a website next to the chat: a dev server on this PC (give port) or an HTML file (give path).', { port: z.number().int().optional(), path: z.string().optional().describe('Full path of an HTML file') },
         (input) => answer(() => this.show.site(cwd(), input)), { alwaysLoad: true }),
+      tool('see_screen', 'Take a picture of this PC\'s own desktop, for example to check a window or an app. The user is asked first, and sees the same picture.', {}, async () => {
+        try {
+          if (chat.mode !== 'bypassPermissions' && !run.sees) {
+            const said = await this.#request(chat, run, 'mcp__myai__see_screen', {}, { suggestions: [true] });
+            if (said.behavior !== 'allow') return no(said.message);
+            run.sees = Boolean(said.updatedPermissions);
+          }
+          return { content: [{ type: 'image', data: (await this.capture()).toString('base64'), mimeType: 'image/jpeg' }] };
+        } catch (err) { return no(err.message); }
+      }, { alwaysLoad: true }),
+      tool('run_as_admin', 'Run one command as root on this PC. The user sees it and has to type their password, so ask once for everything that belongs together, joined with &&. '
+        + 'Put the real commands here, not a script file they can\'t read. It can\'t answer questions, so use flags such as -y. Stops after 30 minutes.',
+      { command: z.string(), reason: z.string().describe('For the user: what this does and why, in one plain sentence') }, async ({ command, reason }) => {
+        try {
+          Admin.readable(command);
+          const said = await this.#request(chat, run, 'mcp__myai__run_as_admin', { command, reason }, {});
+          if (said.behavior !== 'allow') return no(said.message);
+          const { code, out } = await this.admin.run(said.password, command, cwd());
+          return { isError: code !== 0, content: [{ type: 'text', text: `${resultText(out.trim() || '(no output)')}${code ? `\nIt ended with code ${code}.` : ''}` }] };
+        } catch (err) { return no(err.message); }
+      }, { alwaysLoad: true }),
     ] });
   }
 
@@ -218,7 +250,7 @@ export class Runner {
       for (const request of [...run.pending.values()]) request.cancel();
       const current = this.live.get(chat.id) === run;
       if (current) this.live.delete(chat.id);
-      const next = run.stopped || run.closed ? undefined : run.queue.shift();
+      const next = (run.stopped && !run.resume) || run.closed ? undefined : run.queue.shift();
       if (next && current) {
         const fresh = this.#open(chat);
         fresh.queue = run.queue;
@@ -327,7 +359,7 @@ export class Runner {
     this.store.save(chat);
     this.#measure(chat, run);
     clearTimeout(run.force);
-    const next = run.stopped ? undefined : run.queue.shift();
+    const next = run.stopped && !run.resume ? undefined : run.queue.shift();
     run.stopped = false;
     if (next) this.#deliver(chat, run, next); else this.#running(chat, run, false);
   }
@@ -390,12 +422,17 @@ export class Runner {
     });
   }
 
-  answer(chat, id, { decision, message, answers }) {
+  async answer(chat, id, { decision, message, answers, password }) {
     const request = this.live.get(chat.id)?.pending.get(id);
     if (!request) return false;
     const { input, suggestions, settle } = request;
     if (decision === 'deny') {
       settle({ decision, message }, { behavior: 'deny', message: message || 'The user said no.' });
+    } else if (request.tool === 'mcp__myai__run_as_admin') {
+      // A wrong password leaves the question open.
+      await this.admin.check(password);
+      if (!this.live.get(chat.id)?.pending.has(id)) return false;
+      settle({ decision: 'allow' }, { behavior: 'allow', password });
     } else if (request.tool === 'AskUserQuestion') {
       settle({ decision: 'answered', answers }, { behavior: 'allow', updatedInput: { questions: input.questions, answers } });
     } else if (request.tool === 'ExitPlanMode') {
@@ -415,10 +452,14 @@ export class Runner {
   stop(chatId) {
     const run = this.live.get(chatId);
     if (!run?.running || run.stopped) return;
-    run.stopped = true;
     run.queue.length = 0;
     this.#waiting(this.store.get(chatId), run);
     this.log(this.store.get(chatId), { t: 'stopped' });
+    this.#interrupt(run);
+  }
+
+  #interrupt(run) {
+    run.stopped = true;
     for (const request of [...run.pending.values()]) request.cancel();
     const force = () => run.abort.abort();
     if (!run.stream?.interrupt) return force();

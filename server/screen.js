@@ -1,11 +1,12 @@
 // Remote control of the PC's real desktop (Xfce on X11).
 // Each viewer gets its own x11vnc, joined to the page's WebSocket by a private
 // socket. Nothing listens on the network, so the site's sign-in is the only way in.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import { delimiter, join } from 'node:path';
+import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
 
 const DESKTOP = ['xfce4-session', 'xfwm4', 'xfdesktop', 'xfce4-panel'];
@@ -57,6 +58,20 @@ export class Screen {
         ? 'The desktop is using Wayland, which can\'t be shared. Sign out at the PC and pick “Xfce Session” on the sign-in screen.'
         : 'Nobody is signed in at the PC\'s desktop. Sign in there once, or turn on automatic sign-in: ./install.sh --auto-login',
     };
+  }
+
+  // A still picture of the desktop, as a JPEG.
+  async capture() {
+    const { ready, reason, desktop } = await this.status();
+    if (!ready) throw new Error(reason);
+    const dir = await mkdtemp(join(os.tmpdir(), 'myai-shot-'));
+    try {
+      const file = join(dir, 'screen.jpg');
+      await promisify(execFile)('scrot', ['-q', '80', file], { timeout: 15_000, env: { ...process.env, DISPLAY: desktop.display, XAUTHORITY: desktop.auth } });
+      return await readFile(file);
+    } catch (err) {
+      throw new Error(err.code === 'ENOENT' ? 'Taking screenshots isn\'t installed. Update MyAI on the PC.' : `The screenshot didn't work. ${err.stderr ?? err.message}`.trim());
+    } finally { await rm(dir, { recursive: true, force: true }); }
   }
 
   // `allowed` is checked again while connected, so a changed password ends it.

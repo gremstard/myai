@@ -86,6 +86,7 @@ grep -ls cdrom /etc/apt/sources.list.d/*.sources | xargs -r -I{} sudo mv {} {}.d
 |---|---|
 | `myai.local` isn't found | Use the same network, not a guest Wi-Fi. Run `hostname -I` on the PC and open `https://` plus the first address |
 | The page doesn't load at all | On the PC: `systemctl status myai`, then `journalctl -u myai -n 50` |
+| The Update button failed | Its last lines are shown, and all of it is in `/var/lib/myai-update/log`. Then update by hand: `cd ~/myai && git pull && ./install.sh` |
 | The installer stopped with an error | Read its last lines, fix that, and run `./install.sh` again. Running it twice is safe |
 | `git clone` or the installer can't download | Check the internet with `ping -c 3 github.com`. Then run the same command again |
 | It still doesn't work | Restart the PC, then `cd ~/myai && git pull && ./install.sh`. Your chats and passwords are kept |
@@ -98,7 +99,7 @@ You can also reach the PC without its screen: `ssh USERNAME@myai.local`, with yo
 
 ### Update or remove
 
-To update: `cd ~/myai && git pull && ./install.sh`. To remove: `./uninstall.sh`.
+To update: open **System**, press **Check for updates**, then **Update**, and type the PC's password. MyAI restarts, which ends open terminals and websites Claude is running. The same by hand: `cd ~/myai && git pull && ./install.sh`. To remove: `./uninstall.sh`.
 
 The installer turns off sleep so you can always reach the PC. To keep sleep on, add `--allow-sleep`.
 
@@ -110,8 +111,10 @@ The installer turns off sleep so you can always reach the PC. To keep sleep on, 
 - **Changes.** See each edit, tap a line to leave a comment, then send your comments together. Undo a file, or commit. This uses Git, which new projects have from the start.
 - **Edit an old message** to go back to that point. You can also put the files back. That covers files Claude edited, not ones changed by commands it ran.
 - **What Claude is doing** is shown above the message box, with a timer. A step that hasn't finished is marked *running*.
-- **Keep typing while Claude works.** Your messages wait their turn, and you can cancel one before Claude gets to it. Stop cancels them all.
-- **Chat names** are written by Claude from your first message. Click a name to change it.
+- **Keep typing while Claude works.** Enter (or *Send now*) interrupts Claude with your message. Cmd+Enter or Ctrl+Enter (or *Queue*) lets it wait its turn, and you can cancel it until then. Stop cancels them all.
+- **Chat names** are written by Claude from your first message. Click the name, or the pencil in the list, to change it.
+- **Seeing the PC's screen.** Claude can ask to look at the desktop, and you get the same picture in the chat. Everything visible goes to Claude, so it asks first, except in *Full access*.
+- **Administrator commands.** When something needs root, Claude shows you the exact command and why. It runs only if you type the PC's password, every time and in every mode. The password isn't saved. Read the command first: it can change anything on the PC, and Stop doesn't end one that has started.
 - **Shortcuts.** Type `@` for a file and `/` for a command or skill.
 - **Memory.** The "% full" button shows how much room the chat has left, and your plan's limits.
 

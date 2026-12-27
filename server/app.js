@@ -4,6 +4,7 @@ import { readFile, stat, statfs } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Admin } from './admin.js';
 import { Auth } from './auth.js';
 import { Bridge } from './bridge.js';
 import { Files, kindOf } from './files.js';
@@ -37,7 +38,7 @@ const SECURITY = {
 const COOKIE = 'myai';
 const FS_ERRORS = { ENOENT: [404, 'That file or folder doesn\'t exist.'], EACCES: [403, 'You don\'t have permission for that.'], EPERM: [403, 'You don\'t have permission for that.'], ENOTDIR: [400, 'That is not a folder.'], EISDIR: [400, 'That is a folder.'], ENOSPC: [507, 'The disk is full.'], EROFS: [403, 'That disk is read-only.'] };
 
-export function createApp({ dataDir, home = os.homedir(), workspace = join(home, 'myai-workspace'), query, secure = true, tls, sitePorts = [0, 0, 0], ownPorts = [] }) {
+export function createApp({ dataDir, home = os.homedir(), workspace = join(home, 'myai-workspace'), query, secure = true, tls, sitePorts = [0, 0, 0], ownPorts = [], admin = new Admin(), capture }) {
   mkdirSync(workspace, { recursive: true });
   const auth = new Auth(dataDir);
   const store = new Store(dataDir);
@@ -78,10 +79,10 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       return { t: 'site', port };
     },
   };
-  const runner = new Runner({ store, emit, query, workspace, dataDir, show });
+  const screen = new Screen({ home });
+  const runner = new Runner({ store, emit, query, workspace, dataDir, show, admin, capture: capture ?? (() => screen.capture()) });
   const bridge = new Bridge({ store, emit });
   const terminals = new Terminals({ emit, home });
-  const screen = new Screen({ home });
 
   const view = (chat) => ({
     id: chat.id, title: chat.title, kind: chat.kind, updated: chat.updated, cwd: chat.cwd || workspace, mode: chat.mode || 'default', model: chat.model || '', effort: chat.effort || '', context: chat.context ?? null, pinned: Boolean(chat.pinned),
@@ -174,15 +175,15 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
         emit({ type: 'chats' });
         if (chat.kind === 'local') runner.name(chat, text);
       }
-      (chat.kind === 'bridge' ? bridge : runner).send(chat, text, attached);
+      (chat.kind === 'bridge' ? bridge : runner).send(chat, text, attached, body.now === true);
       return {};
     }],
     ['POST', '/api/chats/:id/unsend', 'user', ({ params, body }) => runner.unsend(chatFor(params.id, 'user'), body.uuid)],
-    ['POST', '/api/chats/:id/resolve', 'user', ({ params, body }) => {
+    ['POST', '/api/chats/:id/resolve', 'user', async ({ params, body }) => {
       const chat = chatFor(params.id, 'user');
       if (!['allow', 'always', 'deny'].includes(body.decision)) throw new HttpError(400, 'Unknown decision.');
       const answers = body.answers && typeof body.answers === 'object' ? body.answers : {};
-      const done = (chat.kind === 'bridge' ? bridge : runner).answer(chat, body.id, { ...body, answers });
+      const done = await (chat.kind === 'bridge' ? bridge : runner).answer(chat, body.id, { ...body, answers });
       if (!done) throw new HttpError(409, 'That was already answered, or Claude has stopped.');
       return {};
     }],
@@ -234,6 +235,9 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     ['DELETE', '/api/terminals/:id', 'user', ({ params }) => { terminals.close(params.id); return {}; }],
 
     ['GET', '/api/system', 'user', () => systemInfo(home)],
+    ['GET', '/api/update', 'user', () => admin.news()],
+    ['GET', '/api/update/progress', 'user', () => admin.progress()],
+    ['POST', '/api/update', 'user', ({ body }) => admin.update(body.password, os.userInfo().username)],
     ['GET', '/api/hardware', 'user', () => hardware()],
     ['POST', '/api/hardware', 'user', ({ body }) => hardware(body)],
   ].map(([method, path, role, handler]) => ({

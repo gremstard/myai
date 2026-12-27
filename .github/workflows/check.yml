@@ -54,6 +54,7 @@ jobs:
           sleep 2
           docker exec -u me -e HOME=/home/me -w /home/me pc node myai/scripts/ci-screen.mjs
           docker exec pc grep -x 'hello pc' /tmp/typed
+          docker exec -u me -e HOME=/home/me -w /home/me pc node -e 'import("/opt/myai/server/screen.js").then(async ({ Screen }) => { const p = await new Screen({ home: "/home/me" }).capture(); console.log("picture", p.length); if (p.length < 1000 || p.readUInt16BE(0) !== 0xffd8) process.exit(1); process.exit(0); })'
           sleep 1
           if docker exec pc pgrep x11vnc; then echo "x11vnc was left running"; exit 1; fi
           if docker exec pc bash -c 'ls -d /tmp/myai-screen-*'; then echo "a socket folder was left behind"; exit 1; fi
@@ -62,6 +63,11 @@ jobs:
           docker exec -u me -e USER=me -e HOME=/home/me -w /home/me/myai pc ./install.sh
           docker exec -u me -e HOME=/home/me -w /home/me pc myai send "after update"
           docker exec -u me -e HOME=/home/me pc /home/me/.local/bin/claude mcp get myai
+      - name: Administrator commands and the Update button, with a real password
+        run: |
+          docker exec pc bash -c 'echo "me:pc pass \$1" | chpasswd && mv /etc/sudoers.d/me /root/sudoers-me'
+          docker exec -i -u me -e USER=me -e HOME=/home/me -w /home/me pc bash -euxo pipefail < scripts/ci-admin.sh
+          docker exec pc mv /root/sudoers-me /etc/sudoers.d/me
       - name: Uninstall
         run: |
           docker exec -u me -e USER=me -e HOME=/home/me -w /home/me/myai pc ./uninstall.sh
@@ -69,4 +75,4 @@ jobs:
           docker exec pc test -d /home/me/.local/share/myai/chats
       - name: Logs
         if: failure()
-        run: docker exec pc journalctl -u myai -u myai-hw -u avahi-daemon -n 100 --no-pager
+        run: docker exec pc cat /var/lib/myai-update/log; docker exec pc journalctl -u myai -u myai-hw -u avahi-daemon -n 100 --no-pager

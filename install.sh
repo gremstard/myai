@@ -6,13 +6,13 @@ set -euo pipefail
 
 NAME=myai.local
 APP=/opt/myai
-DATA="$HOME/.local/share/myai"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ALLOW_SLEEP=0 AUTO_LOGIN=0
+ALLOW_SLEEP=0 AUTO_LOGIN=0 FOR=""
 for arg in "$@"; do
   case $arg in
     --allow-sleep) ALLOW_SLEEP=1 ;;
     --auto-login) AUTO_LOGIN=1 ;;
+    --for=*) FOR=${arg#--for=} ;;  # used by the Update button, which already runs as root
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
@@ -20,7 +20,17 @@ done
 step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\n%s\n' "$*" >&2; exit 1; }
 
-[[ $EUID -ne 0 ]] || die "Run this as your normal user, not root. It asks for sudo when needed."
+# "sudo" is for the system, "me" for everything that belongs to the user.
+if [[ $EUID -eq 0 && -n $FOR ]]; then
+  USER=$FOR HOME=$(getent passwd "$FOR" | cut -d: -f6)
+  export USER HOME
+  sudo() { env "$@"; }
+  me() { runuser -u "$USER" -- env "$@"; }
+else
+  [[ $EUID -ne 0 ]] || die "Run this as your normal user, not root. It asks for sudo when needed."
+  me() { "$@"; }
+fi
+DATA="$HOME/.local/share/myai"
 command -v apt-get >/dev/null || die "This installer is for Ubuntu and systems like it."
 sudo true || die "Your user can't use sudo yet. Run this, then restart the PC:
   su -c 'apt-get install -y sudo && /usr/sbin/usermod -aG sudo $USER'"
@@ -39,7 +49,7 @@ for f in $(grep -lE '^[^#]*(file:/+cdrom|cdrom:)' /etc/apt/sources.list /etc/apt
   esac
 done
 sudo apt-get update -q
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm build-essential python3 openssl curl ca-certificates git iproute2 avahi-daemon libnss-mdns x11vnc
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm build-essential python3 openssl curl ca-certificates git iproute2 avahi-daemon libnss-mdns x11vnc scrot
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q openrgb || echo "OpenRGB could not be installed, so light control won't work. Everything else will."
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' || die "MyAI needs Node.js 20 or newer. This system has $(node -v)."
 
@@ -50,24 +60,29 @@ if ! systemctl is-active --quiet myai; then
 fi
 
 export PATH="$HOME/.local/bin:$PATH"
-if ! command -v claude >/dev/null; then
+if [[ ! -x $HOME/.local/bin/claude ]] && ! command -v claude >/dev/null; then
   step "Installing Claude Code"
-  curl -fsSL https://claude.ai/install.sh | bash
+  curl -fsSL https://claude.ai/install.sh | me bash
 fi
 
 step "Building MyAI"
 cd "$SRC"
-npm ci --omit=dev --no-fund --no-audit
-node -e 'import("node-pty").then(() => process.exit(0), (e) => { console.error(e.message); process.exit(1); })' || die "The terminal part did not build. See the messages above."
+me npm ci --omit=dev --no-fund --no-audit
+me node -e 'import("node-pty").then(() => process.exit(0), (e) => { console.error(e.message); process.exit(1); })' || die "The terminal part did not build. See the messages above."
 
 step "Setting up"
-mkdir -p "$DATA" && chmod 700 "$DATA"
-bash scripts/make-cert.sh "$DATA/certs" "$NAME"
+me mkdir -p "$DATA" && me chmod 700 "$DATA"
+me bash scripts/make-cert.sh "$DATA/certs" "$NAME"
 
 # Copy next to the old version, then swap, so a failed copy breaks nothing.
 sudo rm -rf "$APP.new"
 sudo mkdir -p "$APP.new"
 sudo cp -r package.json server bin public hardware node_modules "$APP.new/"
+# What the Update button compares and pulls.
+if version=$(me git rev-parse HEAD 2>/dev/null); then
+  echo "$version" | sudo tee "$APP.new/VERSION" >/dev/null
+  echo "$SRC" | sudo tee "$APP.new/SOURCE" >/dev/null
+fi
 sudo chown -R root:root "$APP.new"
 sudo chmod -R u=rwX,go=rX "$APP.new"
 sudo rm -rf "$APP.old"
@@ -151,8 +166,8 @@ done
 [[ "${ok:-}" == 1 ]] || die "MyAI did not start. See: journalctl -u myai -n 50"
 
 if has_password agent; then
-  myai link
-  claude mcp get myai >/dev/null 2>&1 || claude mcp add --scope user myai -- /usr/local/bin/myai mcp >/dev/null || echo "Could not add MyAI to Claude Code. Later, run: claude mcp add --scope user myai -- myai mcp"
+  me myai link
+  me claude mcp get myai >/dev/null 2>&1 || me claude mcp add --scope user myai -- /usr/local/bin/myai mcp >/dev/null || echo "Could not add MyAI to Claude Code. Later, run: claude mcp add --scope user myai -- myai mcp"
 fi
 
 step "Done. Open https://$NAME on any device on your network."

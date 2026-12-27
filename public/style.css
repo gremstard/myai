@@ -79,6 +79,14 @@ details.thinking { color: var(--dim); font-size: .92rem; }
 .reply > .copy { margin-top: 6px; }
 .md .code { position: relative; }
 .md .code .copy { position: absolute; top: 6px; right: 6px; }
+.spin { flex: none; display: inline-block; width: 13px; height: 13px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+#working { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 792px; margin: 0 auto; padding: 6px 20px; font-size: .92rem; color: var(--dim); }
+#working[hidden] { display: none; }
+#working .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#working .time { font-variant-numeric: tabular-nums; }
+#working.asks .spin { animation: none; border-color: var(--accent); }
+.tool.running { border-color: var(--accent); } .tool.running summary::after { content: 'running'; margin-left: auto; color: var(--accent); }
 .tool.failed summary { color: var(--bad); }
 .tool pre, .request pre { font: .82rem/1.5 var(--mono); margin: 0; padding: 10px 12px; border-top: 1px solid var(--line); max-height: 340px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .request { border: 2px solid var(--accent); border-radius: 12px; background: var(--card); padding: 14px; }
@@ -134,7 +142,8 @@ button[aria-pressed=true], #panel-open[aria-expanded=true] { background: var(--s
 .link { border: 0; background: none; min-height: 0; padding: 0; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
 .link code { color: inherit; }
 .user .link { font: .88rem var(--mono); display: block; margin-top: 4px; }
-.user-row { display: flex; justify-content: flex-end; margin-top: -10px !important; }
+.user-row { display: flex; justify-content: flex-end; align-items: center; gap: 4px; margin-top: -10px !important; }
+.user-row .note { margin: 0; font-size: .82rem; }
 .user-row button { font-size: .82rem; min-height: 28px; padding: 1px 9px; color: var(--dim); border-color: transparent; background: none; }
 #todo { width: min(760px, calc(100% - 32px)); margin: 0 auto 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: .92rem; }
 #todo summary { padding: 7px 14px; cursor: pointer; } #todo ul { list-style: none; margin: 0; padding: 0 14px 10px; max-height: 22vh; overflow-y: auto; }
@@ -233,5 +242,5 @@ dialog input { width: 100%; margin-bottom: 14px; }
   #tab-chat > #talk > .bar { flex-wrap: wrap; }
   #panel { position: absolute; inset: 0; background: var(--bg); border: 0; z-index: 3; }
 }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } .spin { animation-duration: 4s; } }
 @media (pointer: fine) { #screen-keys { display: none; } }

@@ -109,6 +109,9 @@ The installer turns off sleep so you can always reach the PC. To keep sleep on, 
 - **Photos and files.** Pictures appear in the chat; click one to enlarge it. File names Claude mentions are links.
 - **Changes.** See each edit, tap a line to leave a comment, then send your comments together. Undo a file, or commit. This uses Git, which new projects have from the start.
 - **Edit an old message** to go back to that point. You can also put the files back. That covers files Claude edited, not ones changed by commands it ran.
+- **What Claude is doing** is shown above the message box, with a timer. A step that hasn't finished is marked *running*.
+- **Keep typing while Claude works.** Your messages wait their turn, and you can cancel one before Claude gets to it. Stop cancels them all.
+- **Chat names** are written by Claude from your first message. Click a name to change it.
 - **Shortcuts.** Type `@` for a file and `/` for a command or skill.
 - **Memory.** The "% full" button shows how much room the chat has left, and your plan's limits.
 

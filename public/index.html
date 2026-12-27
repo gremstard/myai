@@ -51,6 +51,7 @@
         <button id="chat-delete" data-user>Delete</button>
       </header>
       <div id="log" tabindex="-1"></div>
+      <div id="working" hidden><span class="spin" aria-hidden="true"></span><span class="grow" role="status"></span><span class="time" aria-hidden="true"></span></div>
       <details id="todo" hidden><summary></summary><ul></ul></details>
       <form id="composer">
         <div id="attached"></div>
@@ -68,14 +69,14 @@
               <option value="bypassPermissions">Full access, never ask</option>
             </select>
             <select id="model" aria-label="Model">
-              <option value="">Model</option>
+              <option value="">Model: default</option>
               <option value="opus">Opus</option>
               <option value="fable">Fable</option>
               <option value="sonnet">Sonnet</option>
               <option value="haiku">Haiku</option>
             </select>
             <select id="effort" aria-label="Effort">
-              <option value="">Effort</option>
+              <option value="">Effort: default</option>
               <option value="low">Low effort</option>
               <option value="medium">Medium effort</option>
               <option value="high">High effort</option>

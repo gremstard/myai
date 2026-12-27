@@ -84,6 +84,14 @@ export class Store {
     this.rewrite(chat);
   }
 
+  // Drops one event, such as a message that was never sent.
+  drop(chat, event) {
+    const log = this.events(chat.id);
+    chat.seq = Math.max(chat.seq ?? 0, log.at(-1)?.seq ?? 0);
+    this.logs.set(chat.id, log.filter((e) => e !== event));
+    this.rewrite(chat);
+  }
+
   remove(id) {
     this.chats.delete(id);
     this.logs.delete(id);

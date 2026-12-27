@@ -172,10 +172,12 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       if (chat.title === 'New chat' && text) {
         chat.title = text.split('\n')[0].slice(0, 60);
         emit({ type: 'chats' });
+        if (chat.kind === 'local') runner.name(chat, text);
       }
       (chat.kind === 'bridge' ? bridge : runner).send(chat, text, attached);
       return {};
     }],
+    ['POST', '/api/chats/:id/unsend', 'user', ({ params, body }) => runner.unsend(chatFor(params.id, 'user'), body.uuid)],
     ['POST', '/api/chats/:id/resolve', 'user', ({ params, body }) => {
       const chat = chatFor(params.id, 'user');
       if (!['allow', 'always', 'deny'].includes(body.decision)) throw new HttpError(400, 'Unknown decision.');

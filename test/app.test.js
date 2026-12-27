@@ -17,6 +17,11 @@ let app, server, base, user, agent, turns = [];
 // Stands in for the Agent SDK. The prompt decides what "Claude" does.
 // Like the real one, it stays open between messages.
 async function* fakeQuery({ prompt, options }) {
+  if (typeof prompt === 'string') {
+    // The separate question that names a chat.
+    if (prompt.includes('\nfail\n')) throw new Error('Not logged in');
+    return yield { type: 'result', subtype: 'success', is_error: false, result: `"About ${prompt.split('\n')[1]}."` };
+  }
   for await (const value of prompt) yield* fakeTurn(value, options);
 }
 async function* fakeTurn(value, options) {
@@ -124,11 +129,41 @@ test('a chat turn is saved and the session continues', async () => {
   await say(id, 'hello');
   const chat = await until(async () => { const c = await events(id); return !c.running && c; });
   assert.deepEqual(chat.events.map((e) => e.t), ['user', 'text', 'tool', 'result']);
-  assert.equal(chat.title, 'hello');
+  assert.equal((await until(async () => { const c = await events(id); return c.title !== 'hello' && c; })).title, 'About hello');
   await say(id, 'again');
   await until(async () => turns.at(-1).text === 'again' && !(await events(id)).running);
   assert.equal(turns.at(-1).options, turns.at(-2).options, 'the session stays open');
   assert.equal(turns.at(-1).options.permissionMode, 'auto');
+});
+
+test('a name you choose stays, and a failed naming keeps the first line', async () => {
+  const named = await newChat({ title: 'Mine' });
+  await say(named, 'hello');
+  const failed = await newChat();
+  await say(failed, 'fail');
+  await until(async () => !(await events(named)).running && !(await events(failed)).running);
+  assert.equal((await events(named)).title, 'Mine');
+  assert.equal((await events(failed)).title, 'fail');
+});
+
+test('a waiting message can be taken back', async () => {
+  const id = await newChat();
+  await say(id, 'permission');
+  const first = await until(async () => { const c = await events(id); return c.open.length && c; });
+  await say(id, 'taken back');
+  await say(id, 'still sent');
+  const { waiting, events: log } = await events(id);
+  assert.equal(waiting.length, 2);
+  const uuid = log.find((e) => e.text === 'taken back').uuid;
+  assert.equal(uuid, waiting[0]);
+  assert.equal((await call(agent, 'POST', `/api/chats/${id}/unsend`, { uuid })).status, 403);
+  assert.equal((await call(user, 'POST', `/api/chats/${id}/unsend`, { uuid })).body.text, 'taken back');
+  assert.equal((await call(user, 'POST', `/api/chats/${id}/unsend`, { uuid })).status, 409);
+  await call(user, 'POST', `/api/chats/${id}/resolve`, { id: first.open[0], decision: 'allow' });
+  const done = await until(async () => { const c = await events(id); return !c.running && c; });
+  assert.deepEqual(done.waiting, []);
+  assert.deepEqual(done.events.filter((e) => e.t === 'user').map((e) => e.text), ['permission', 'still sent']);
+  assert.ok(turns.some((t) => t.text === 'still sent') && !turns.some((t) => t.text === 'taken back'));
 });
 
 test('permission requests and questions wait for an answer', async () => {

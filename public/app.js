@@ -302,10 +302,11 @@ function listen() {
     if (m.type !== 'delta') renderList();
     if (!chat || m.chat !== chat.id) return;
     if (m.type === 'reload') return void openChat(m.chat, true).catch(() => {});
+    if (m.type === 'waiting') { chat.waiting = m.waiting; drawWaiting(); }
     if (m.type === 'context') { chat.context = m.percent; renderBar(); }
     if (m.type === 'background') { chat.background = m.tasks; renderBar(); }
     if (m.type === 'event') addEvent(m.event);
-    if (m.type === 'delta') { chat.partial += m.text; drawPartial(); }
+    if (m.type === 'delta') { chat.partial += m.text; drawPartial(); drawWorking(); }
     if (m.type === 'state') { chat.running = m.running; if (!m.running) { chat.partial = ''; drawPartial(); panel.refresh(); lookAgain(); } renderBar(); drawTodo(); }
     if (m.type === 'online') { chat.online = m.online; renderBar(); }
   };
@@ -352,7 +353,7 @@ function renderList() {
   $('chats').replaceChildren(...shown.map((c) => {
     const tag = c.kind === 'bridge' ? (c.online ? 'connected' : 'away') : c.running ? 'working' : c.pinned ? 'pinned' : '';
     const button = el('button', { onclick: () => { openTab('chat'); openChat(c.id).catch((err) => toast(err.message)); } },
-      el('span', { className: 'name', textContent: c.title }), tag && el('span', { className: 'tag', textContent: tag }));
+      el('span', { className: 'name', textContent: c.title }), tag === 'working' ? el('span', { className: 'spin', role: 'img', ariaLabel: 'Claude is working' }) : tag && el('span', { className: 'tag', textContent: tag }));
     if (c.id === chat?.id) button.setAttribute('aria-current', 'true');
     return el('li', {}, button);
   }));
@@ -403,6 +404,7 @@ function renderBar() {
   $('panel-open').hidden = agent || bridge || !chat;
   $('chat-context').hidden = chat?.context == null;
   $('chat-context').textContent = `${chat?.context}% full`;
+  drawWorking();
   $('chat-tasks').hidden = !chat?.background?.length;
   $('chat-tasks').textContent = `${chat?.background?.length} in background`;
   if (!chat) {
@@ -411,7 +413,7 @@ function renderBar() {
     $('text').placeholder = 'Message Claude';
     return;
   }
-  $('chat-status').textContent = bridge ? (agent ? 'You are replying as Claude' : chat.online ? 'Claude is connected' : 'Claude is away') : chat.running ? 'Working…' : '';
+  $('chat-status').textContent = bridge ? (agent ? 'You are replying as Claude' : chat.online ? 'Claude is connected' : 'Claude is away') : '';
   $('stop').hidden = bridge || !chat.running;
   $('text').placeholder = agent ? 'Reply as Claude' : 'Message Claude';
 }
@@ -435,6 +437,7 @@ function renderChat(keepScroll) {
       el('p', { textContent: chat.kind === 'bridge' ? `Tell a Claude that has the MyAI connection to join the chat named “${chat.title}”.` : `Claude will work in ${short(chat.cwd)}.` })));
   }
   for (const e of chat.events) drawEvent(e);
+  drawWorking();
   drawPartial();
   if (stick) toBottom(); else $('log').scrollTop = top;
 }
@@ -450,6 +453,8 @@ function addEvent(e) {
   $('partial')?.remove();
   drawEvent(e);
   drawPartial();
+  skew = Date.now() - e.at;
+  drawWorking();
   if (['tool', 'result', 'user'].includes(e.t)) drawTodo();
   // On a wide screen there is room to open the site right away.
   if (e.t === 'site' && me.role === 'user' && tab === 'chat' && matchMedia('(min-width: 1000px)').matches) panel.openSite(e.port ? { port: e.port } : { path: e.path });
@@ -476,6 +481,40 @@ function todos() {
   }
   return list;
 }
+// The line above the message box: what Claude is doing right now, and for how long.
+let skew = 0;
+const HIDDEN = /^(TodoWrite|Task(Create|Update|List|Get)|ToolSearch)$/;
+function doing({ name, input }) {
+  const what = summary(input);
+  if (name === 'Bash') return `Running: ${input.description || what}`;
+  if (name === 'Read') return `Reading ${what}`;
+  if (/Edit|Write/.test(name)) return `Editing ${what}`;
+  if (/^(Grep|Glob)$/.test(name)) return `Searching for ${what}`;
+  if (/^Web/.test(name)) return `Looking on the web: ${what}`;
+  if (/^(Agent|Task)$/.test(name)) return `A helper is working: ${input.description || what}`;
+  return `Using ${name.replace(/^mcp__(.+?)__/, '$1: ')}`;
+}
+// Steps that have started and not finished, in this turn only.
+function unfinished() {
+  const from = chat.events.findLastIndex((e) => e.t === 'stopped' || e.t === 'error' || (e.t === 'user' && e.after !== undefined));
+  const now = chat.events.slice(from + 1), done = new Set(now.filter((e) => e.t === 'result').map((e) => e.id));
+  return now.filter((e) => e.t === 'tool' && !done.has(e.id));
+}
+function drawWorking() {
+  const on = Boolean(chat?.running) && chat.kind !== 'bridge', steps = on ? unfinished() : [], ids = new Set(steps.map((e) => e.id));
+  $('working').hidden = !on;
+  document.querySelectorAll('#log .tool').forEach((row) => row.classList.toggle('running', ids.has(row.dataset.tool) && !chat.open.length));
+  if (!on) return;
+  const seen = steps.filter((e) => !HIDDEN.test(e.name)), last = chat.events.at(-1), asks = chat.open.length > 0;
+  const text = last?.t === 'stopped' ? 'Stopping…' : asks ? 'Waiting for your answer' : seen.length ? `${doing(seen.at(-1))}${seen.length > 1 ? ` (and ${seen.length - 1} more)` : ''}` : chat.partial ? 'Writing…' : 'Thinking…';
+  const label = $('working').querySelector('.grow');
+  if (label.textContent !== text) label.textContent = text;
+  $('working').classList.toggle('asks', asks);
+  const seconds = Math.max(0, Math.floor((Date.now() - skew - ((asks ? last : seen.at(-1) ?? last)?.at ?? Date.now())) / 1000));
+  $('working').querySelector('.time').textContent = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+setInterval(() => { if (chat?.running && tab === 'chat') drawWorking(); }, 1000);
+
 function drawTodo() {
   const list = todos(), done = list.filter((x) => x.status === 'completed').length;
   // Once everything is finished and Claude rests, it only takes up space.
@@ -489,7 +528,7 @@ function drawTodo() {
 
 async function loadOffers() {
   offers = await api('/api/claude');
-  if (offers.models.length) { $('model').replaceChildren(...offers.models.map((m) => el('option', { value: m.value, textContent: m.value ? m.name : 'Model' }))); renderBar(); }
+  if (offers.models.length) { $('model').replaceChildren(...offers.models.map((m) => el('option', { value: m.value, textContent: m.value ? m.name : 'Model: default' }))); renderBar(); }
 }
 async function loadProjects() { projects = await api('/api/projects'); }
 
@@ -574,6 +613,30 @@ function summary(input = {}) {
 }
 const details = (input) => (typeof input?.command === 'string' ? input.command : JSON.stringify(input, null, 2));
 
+// Under each of your messages: Edit, or Cancel while it waits for its turn.
+function userRow(e) {
+  const row = el('div', { className: 'user-row' });
+  row.fill = () => {
+    const waits = Boolean(chat?.waiting?.includes(e.uuid));
+    if (row.waits === waits) return;
+    row.waits = waits;
+    row.replaceChildren(...(waits
+      ? [el('span', { className: 'note', textContent: 'Waiting for its turn' }), el('button', { type: 'button', textContent: 'Cancel', onclick: () => unsend(e).catch((err) => toast(err.message)) })]
+      : [el('button', { type: 'button', textContent: 'Edit', title: 'Go back to this message', onclick: () => goBack(e).catch((err) => toast(err.message)) })]));
+  };
+  row.fill();
+  return row;
+}
+const drawWaiting = () => document.querySelectorAll('#log .user-row').forEach((row) => row.fill?.());
+async function unsend(e) {
+  const { text, files } = await post(`/api/chats/${chat.id}/unsend`, { uuid: e.uuid });
+  // Back in the box to change it, unless something else is being written.
+  if ($('text').value.trim() || attached.length) return;
+  attached = files;
+  renderAttached();
+  write(text);
+}
+
 function drawEvent(e) {
   const log = $('log');
   if (e.t === 'user') {
@@ -582,7 +645,7 @@ function drawEvent(e) {
     for (const f of e.files ?? []) {
       if (PICTURE.test(f) && me.role === 'user') { if (!node.querySelector('.gallery')) node.append(el('div', { className: 'gallery' })); node.querySelector('.gallery').append(thumb(f)); } else node.append(me.role === 'user' ? el('button', { type: 'button', className: 'link', textContent: short(f), onclick: async () => { const hit = await check(f); if (hit) openPath(hit); else toast('That file is gone.'); } }) : el('div', {}, short(f)));
     }
-    if (e.uuid && me.role === 'user') log.append(el('div', { className: 'user-row' }, el('button', { type: 'button', textContent: 'Edit', title: 'Go back to this message', onclick: () => goBack(e).catch((err) => toast(err.message)) })));
+    if (e.uuid && me.role === 'user') { log.append(userRow(e)); }
   } else if (e.t === 'note') {
     log.append(el('p', { className: 'note', textContent: e.text }));
   } else if (e.t === 'show') {
@@ -594,7 +657,7 @@ function drawEvent(e) {
   } else if (e.t === 'thinking') {
     log.append(el('details', { className: 'thinking' }, el('summary', { textContent: 'Thinking' }), markdown(e.text)));
   } else if (e.t === 'tool') {
-    if (/^(TodoWrite|Task(Create|Update|List|Get)|ToolSearch)$/.test(e.name)) return;
+    if (HIDDEN.test(e.name)) return;
     log.append(toolRow(e));
   } else if (e.t === 'result') {
     const node = log.querySelector(`[data-tool="${CSS.escape(e.id)}"]`);

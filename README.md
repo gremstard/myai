@@ -10,7 +10,7 @@ Your own private web page for Claude, running on your PC. Open `https://myai.loc
 - **Screen**: see the PC's desktop and control it with your mouse, keyboard or finger.
 - **System**: processor, memory, disk and graphics use, plus fan speed, lights and a night mode.
 
-Still need to put Xubuntu on the PC? Start with [docs/ubuntu.md](docs/ubuntu.md). Already have it? Go to [Set it up](#set-it-up-step-by-step).
+Still need to put Xubuntu on the PC? Start with [docs/ubuntu.md](docs/ubuntu.md), or [without a USB stick](docs/no-usb.md). Already have it? Go to [Set it up](#set-it-up-step-by-step).
 
 ## Set it up, step by step
 
@@ -80,6 +80,8 @@ Now open **Chats**, press **New chat**, and say hello. If Claude answers, everyt
 | `myai.local` isn't found | Use the same network, not a guest Wi-Fi. Run `hostname -I` on the PC and open `https://` plus the first address |
 | The page doesn't load at all | On the PC: `systemctl status myai`, then `journalctl -u myai -n 50` |
 | The installer stopped with an error | Read its last lines, fix that, and run `./install.sh` again. Running it twice is safe |
+| `git clone` or the installer can't download | Check the internet with `ping -c 3 github.com`. Then run the same command again |
+| It still doesn't work | Restart the PC, then `cd ~/myai && git pull && ./install.sh`. Your chats and passwords are kept |
 | Claude doesn't answer | Repeat step 5. Your plan's limit may also be used up |
 | No fans are listed | Restart the PC once. If there are still none, Linux doesn't support this board's fan chip: set a silent fan curve in the BIOS instead |
 | You forgot a MyAI password | On the PC: `myai set-password user` |

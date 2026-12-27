@@ -35,6 +35,12 @@ jobs:
           docker run -d --name pc --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw pc
           docker cp . pc:/home/me/myai && docker exec pc chown -R me:me /home/me/myai
           sleep 5
+          # What Xubuntu's own installer can leave behind: a disc that is no longer there.
+          docker exec -i pc bash <<'EOF'
+          printf 'Types: deb\nURIs: file:/cdrom\nSuites: resolute\nComponents: main\n' > /etc/apt/sources.list.d/cdrom.sources
+          echo 'deb [check-date=no] file:///cdrom resolute main' >> /etc/apt/sources.list
+          if apt-get update; then echo "the leftover disc should have failed"; exit 1; fi
+          EOF
       - name: Install
         run: docker exec -u me -e USER=me -e HOME=/home/me -w /home/me/myai pc ./install.sh
       - name: Use it

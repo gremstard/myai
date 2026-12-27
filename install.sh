@@ -25,7 +25,19 @@ command -v apt-get >/dev/null || die "This installer is for Ubuntu and systems l
 sudo true || die "Your user can't use sudo yet. Run this, then restart the PC:
   su -c 'apt-get install -y sudo && /usr/sbin/usermod -aG sudo $USER'"
 
+if grep -q /casper/ /proc/cmdline; then
+  die "This is the Xubuntu installer's trial desktop, and nothing here is kept. Install Xubuntu first, restart, then run this again."
+fi
+
 step "Installing system packages"
+# Xubuntu's installer can leave its own disc behind as a place to get packages, which makes every update fail.
+for f in $(grep -lE '^[^#]*(file:/+cdrom|cdrom:)' /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources} 2>/dev/null || true); do
+  echo "Turning off the leftover installer disc in $f"
+  case $f in
+    *.sources) sudo mv "$f" "$f.disabled" ;;
+    *) sudo sed -i -E '/cdrom/ s/^[[:space:]]*deb/# &/' "$f" ;;
+  esac
+done
 sudo apt-get update -q
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm build-essential python3 openssl curl ca-certificates git iproute2 avahi-daemon libnss-mdns x11vnc
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q openrgb || echo "OpenRGB could not be installed, so light control won't work. Everything else will."

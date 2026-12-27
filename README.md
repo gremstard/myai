@@ -75,6 +75,13 @@ Now open **Chats**, press **New chat**, and say hello. If Claude answers, everyt
 
 ### If something doesn't work
 
+**Errors about `/cdrom` when running `sudo apt update`?** Xubuntu's installer left its disc behind as a place to get packages. Turn it off, then repeat the command that failed:
+
+```bash
+sudo sed -i -E '/cdrom/ s/^deb/# deb/' /etc/apt/sources.list
+grep -ls cdrom /etc/apt/sources.list.d/*.sources | xargs -r -I{} sudo mv {} {}.disabled
+```
+
 | Problem | Try |
 |---|---|
 | `myai.local` isn't found | Use the same network, not a guest Wi-Fi. Run `hostname -I` on the PC and open `https://` plus the first address |

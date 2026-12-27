@@ -22,6 +22,18 @@ sudo grep '"on": true' /var/lib/myai-hw/state.json
 sudo systemctl kill -s KILL myai-hw; sleep 6; systemctl is-active myai-hw
 openrgb --version || echo "OpenRGB is missing"
 
+# A website from a project: found, shown on its own port, and private.
+"${site[@]}" https://myai.local/api/projects -d '{"name":"ci-site"}' >/dev/null
+echo 'hello from a site' > "$HOME/myai-workspace/ci-site/index.html"
+(cd "$HOME/myai-workspace/ci-site" && exec python3 -m http.server 8941 >/dev/null 2>&1) & dev=$!
+sleep 2
+"${site[@]}" https://myai.local/api/sites | grep '"port":8941'
+gate=$("${site[@]}" https://myai.local/api/sites -d '{"port":8941}' | tee /dev/stderr | grep -oE '"gate":[0-9]+' | cut -d: -f2)
+"${site[@]}" "https://myai.local:$gate/" | grep 'hello from a site'
+test "$(curl -s --cacert "$ca" -o /dev/null -w '%{http_code}' "https://myai.local:$gate/")" = 401
+kill "$dev"
+"${site[@]}" "https://myai.local/api/changes?cwd=$HOME/myai-workspace/ci-site" | grep 'index.html'
+
 # The terminal, on Linux.
 id=$("${site[@]}" https://myai.local/api/terminals -d '{}' | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
 "${site[@]}" "https://myai.local/api/terminals/$id/input" -d '{"data":"echo $((6*7))x; sudo -n id -u\r"}'

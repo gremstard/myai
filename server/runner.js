@@ -1,11 +1,21 @@
 // Runs Claude on this PC for "local" chats, through the Claude Agent SDK.
 // It uses whatever login `claude` already has for this Linux user.
+//
+// Each chat keeps one live Claude Code session between messages, so a dev server
+// Claude starts in the background keeps running after it has replied.
+import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { HttpError } from './http.js';
 import { openRequests } from './store.js';
 
-export const MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
+export const MODES = ['auto', 'default', 'acceptEdits', 'plan', 'bypassPermissions'];
+export const EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MAX_RESULT = 20_000;
+const IDLE = 15 * 60_000;
+const PICTURES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 
 const resultText = (content) => {
   const text = typeof content === 'string'
@@ -14,10 +24,32 @@ const resultText = (content) => {
   return text.length > MAX_RESULT ? `${text.slice(0, MAX_RESULT)}\n… (cut)` : text;
 };
 
+// Messages for one session, handed over as they come.
+function inbox() {
+  const waiting = [];
+  let wake, closed = false;
+  return {
+    push(message) { waiting.push(message); wake?.(); },
+    close() { closed = true; wake?.(); },
+    async* [Symbol.asyncIterator]() {
+      while (!closed) {
+        if (waiting.length) yield waiting.shift();
+        else await new Promise((resolve) => { wake = resolve; });
+      }
+    },
+  };
+}
+
 export class Runner {
-  constructor({ store, emit, query, workspace }) {
-    Object.assign(this, { store, emit, query, workspace });
-    this.active = new Map();
+  constructor({ store, emit, query, workspace, dataDir, show }) {
+    Object.assign(this, { store, emit, query, workspace, show });
+    this.live = new Map();
+    this.media = join(dataDir, 'media');
+    this.cache = join(dataDir, 'claude.json');
+    // What Claude Code last told us it offers, so menus work before a session starts.
+    this.offers = { models: [], commands: [] };
+    try { this.offers = JSON.parse(readFileSync(this.cache, 'utf8')); } catch { /* first run */ }
+    this.limits = null;
     // Anything still waiting when the server last stopped can't be answered now.
     for (const chat of store.list()) {
       if (chat.kind !== 'local') continue;
@@ -34,89 +66,133 @@ export class Runner {
   }
 
   state(chatId) {
-    const run = this.active.get(chatId);
-    return { running: Boolean(run), partial: run?.partial ?? '', queued: run?.queue.length ?? 0 };
+    const run = this.live.get(chatId);
+    return { running: Boolean(run?.running), partial: run?.partial ?? '', queued: run?.queue.length ?? 0, background: run?.tasks ?? [] };
+  }
+
+  #running(chat, run, on) {
+    if (run.running === on) return;
+    run.running = on;
+    clearTimeout(run.idle);
+    if (!on) this.#rest(chat, run);
+    this.emit({ type: 'state', chat: chat.id, running: on });
+  }
+
+  // A quiet session is closed to free memory. The next message picks it up again.
+  #rest(chat, run) {
+    clearTimeout(run.idle);
+    run.idle = setTimeout(() => { if (!run.running && !run.tasks.length) this.close(chat.id); }, IDLE);
+    run.idle.unref();
   }
 
   send(chat, text, files = []) {
-    this.log(chat, { t: 'user', text, files });
+    const uuid = randomUUID();
     const prompt = files.length ? `${text}\n\nAttached files:\n${files.map((f) => `- ${f}`).join('\n')}` : text;
-    const run = this.active.get(chat.id);
-    if (run) {
-      run.queue.push(prompt);
-      return;
-    }
-    const fresh = { queue: [prompt], pending: new Map(), partial: '', stopped: false };
-    this.active.set(chat.id, fresh);
-    this.#drain(chat, fresh);
+    const run = this.live.get(chat.id);
+    const event = this.log(chat, { t: 'user', text, files, uuid, ...(!run?.running && { after: chat.last ?? null }) });
+    const item = { uuid, prompt, event };
+    if (run?.running) return void run.queue.push(item);
+    this.#deliver(chat, run ?? this.#open(chat), item);
   }
 
-  async #drain(chat, run) {
-    this.emit({ type: 'state', chat: chat.id, running: true });
-    try {
-      while (run.queue.length && !run.stopped) await this.#turn(chat, run, run.queue.shift());
-    } finally {
-      this.active.delete(chat.id);
-      this.emit({ type: 'state', chat: chat.id, running: false });
-    }
+  #deliver(chat, run, { uuid, prompt, event }) {
+    // A queued message only now learns which reply it follows.
+    if (event.after === undefined) { event.after = chat.last ?? null; this.store.rewrite(chat); }
+    Object.assign(run, { stopped: false, failed: false, spoke: false, partial: '' });
+    this.#running(chat, run, true);
+    run.inbox.push({ type: 'user', uuid, message: { role: 'user', content: prompt }, parent_tool_use_id: null });
   }
 
-  async #turn(chat, run, prompt) {
-    let finish;
-    const finished = new Promise((resolve) => { finish = resolve; });
-    // Permission prompts need the input stream to stay open for the whole turn.
-    async function* input() {
-      yield { type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null };
-      await finished;
-    }
-    run.abort = new AbortController();
-    run.failed = false;
+  #options(chat, run) {
+    const mode = MODES.includes(chat.mode) ? chat.mode : 'default';
+    return {
+      cwd: chat.cwd || this.workspace,
+      abortController: run.abort,
+      permissionMode: mode,
+      // Only makes "full access" possible to choose later, without restarting.
+      allowDangerouslySkipPermissions: true,
+      enableFileCheckpointing: true,
+      ...(chat.model && { model: chat.model }),
+      ...(chat.effort && { effort: chat.effort }),
+      ...(chat.sessionId && { resume: chat.sessionId, ...(chat.resumeAt && { resumeSessionAt: chat.resumeAt }) }),
+      thinking: { type: 'adaptive', display: 'summarized' },
+      includePartialMessages: true,
+      settingSources: ['user', 'project', 'local'],
+      mcpServers: { myai: this.#tools(chat) },
+      allowedTools: ['mcp__myai__show_file', 'mcp__myai__open_site'],
+      systemPrompt: {
+        type: 'preset',
+        preset: 'claude_code',
+        append: 'You are being used through MyAI, a private web page the user opens from other devices, so they cannot see this PC\'s screen or open localhost themselves. '
+          + 'Replies are shown as Markdown, and file paths you mention become links they can open. '
+          + 'When you make or find an image, video, PDF or page they should see, call show_file. '
+          + 'To show a website, start its dev server with Bash in the background (it keeps running after you reply), wait until it answers, then call open_site with its port. '
+          + 'A plain HTML page needs no server: call open_site with its path.',
+      },
+      canUseTool: (name, input, info) => this.#request(chat, run, name, input, info),
+    };
+  }
+
+  #tools(chat) {
+    const answer = async (fn) => {
+      try {
+        const event = await fn();
+        this.log(chat, event);
+        return { content: [{ type: 'text', text: 'Shown to the user.' }] };
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: err.message }] };
+      }
+    };
+    const cwd = () => chat.cwd || this.workspace;
+    return createSdkMcpServer({ name: 'myai', version: '1.0.0', tools: [
+      tool('show_file', 'Show the user a file from this PC, such as an image, video, PDF or document, right in the chat.', { path: z.string().describe('Full path') },
+        ({ path }) => answer(() => this.show.file(cwd(), path)), { alwaysLoad: true }),
+      tool('open_site', 'Open a website next to the chat: a dev server on this PC (give port) or an HTML file (give path).', { port: z.number().int().optional(), path: z.string().optional().describe('Full path of an HTML file') },
+        (input) => answer(() => this.show.site(cwd(), input)), { alwaysLoad: true }),
+    ] });
+  }
+
+  #open(chat) {
+    const run = { queue: [], pending: new Map(), tasks: [], partial: '', running: false, stopped: false, inbox: inbox(), abort: new AbortController() };
+    this.live.set(chat.id, run);
+    this.#listen(chat, run);
+    return run;
+  }
+
+  async #listen(chat, run) {
     try {
       const cwd = chat.cwd || this.workspace;
       if (!existsSync(cwd)) throw new Error(`The folder ${cwd} doesn't exist any more.`);
-      const mode = MODES.includes(chat.mode) ? chat.mode : 'default';
-      const stream = this.query({
-        prompt: input(),
-        options: {
-          cwd,
-          abortController: run.abort,
-          permissionMode: mode,
-          ...(mode === 'bypassPermissions' && { allowDangerouslySkipPermissions: true }),
-          ...(chat.model && { model: chat.model }),
-          ...(chat.sessionId && { resume: chat.sessionId }),
-          thinking: { type: 'adaptive', display: 'summarized' },
-          includePartialMessages: true,
-          settingSources: ['user', 'project', 'local'],
-          systemPrompt: {
-            type: 'preset',
-            preset: 'claude_code',
-            append: 'You are being used through MyAI, a private web page the user opens from other devices. '
-              + 'They cannot see this PC\'s screen. Replies are shown as Markdown. '
-              + 'They can open files you create in the Files tab, so give full paths.',
-          },
-          canUseTool: (tool, toolInput, info) => this.#request(chat, run, tool, toolInput, info),
-        },
-      });
-      run.stream = stream;
-      for await (const message of stream) {
-        this.#handle(chat, run, message);
-        if (message.type === 'result') finish();
-      }
+      run.stream = this.query({ prompt: run.inbox, options: this.#options(chat, run) });
+      for await (const message of run.stream) this.#handle(chat, run, message);
     } catch (err) {
       // The SDK also throws after an error result, which is already in the chat.
-      if (!run.stopped && !run.failed) this.log(chat, { t: 'error', text: err.message || String(err) });
+      if (!run.stopped && !run.failed && !run.closed && !run.abort.signal.aborted) this.log(chat, { t: 'error', text: err.message || String(err) });
     } finally {
-      finish();
+      clearTimeout(run.idle);
       run.partial = '';
-      for (const [id, request] of run.pending) request.cancel(id);
+      run.inbox.close();
+      for (const request of [...run.pending.values()]) request.cancel();
+      const current = this.live.get(chat.id) === run;
+      if (current) this.live.delete(chat.id);
+      const next = run.stopped || run.closed ? undefined : run.queue.shift();
+      if (next && current) {
+        const fresh = this.#open(chat);
+        fresh.queue = run.queue;
+        this.#deliver(chat, fresh, next);
+      } else if (run.running) this.emit({ type: 'state', chat: chat.id, running: false });
+      if (run.tasks.length) this.emit({ type: 'background', chat: chat.id, tasks: [] });
+      run.ended?.();
     }
   }
 
   #handle(chat, run, m) {
-    if (m.type === 'system' && m.subtype === 'init' && m.session_id !== chat.sessionId) {
-      chat.sessionId = m.session_id;
-      this.store.save(chat);
-    } else if (m.type === 'stream_event' && !m.parent_tool_use_id) {
+    if (run.closed) return;
+    // Claude can also start by itself, for example when a background command ends.
+    if (!run.running && !run.stopped && (m.type === 'assistant' || m.type === 'stream_event') && !m.parent_tool_use_id) this.#running(chat, run, true);
+
+    if (m.type === 'system') this.#system(chat, run, m);
+    else if (m.type === 'stream_event' && !m.parent_tool_use_id) {
       const delta = m.event?.delta;
       if (m.event?.type === 'content_block_delta' && delta?.type === 'text_delta') {
         run.partial += delta.text;
@@ -126,30 +202,135 @@ export class Runner {
       // The error result that follows says the same thing.
       run.partial = '';
     } else if (m.type === 'assistant') {
+      const sub = Boolean(m.parent_tool_use_id);
+      if (m.uuid && !sub) chat.last = m.uuid;
       for (const block of m.message.content) {
-        const sub = Boolean(m.parent_tool_use_id);
         if (block.type === 'thinking' && block.thinking?.trim() && !sub) {
           this.log(chat, { t: 'thinking', text: block.thinking });
         } else if (block.type === 'text' && block.text.trim() && !sub) {
           run.partial = '';
+          run.spoke = true;
           this.log(chat, { t: 'text', text: block.text });
-        } else if (block.type === 'tool_use' && block.name !== 'AskUserQuestion') {
+        } else if (block.type === 'tool_use' && !['AskUserQuestion', 'mcp__myai__show_file', 'mcp__myai__open_site'].includes(block.name)) {
           this.log(chat, { t: 'tool', id: block.id, name: block.name, input: block.input, sub });
         }
       }
     } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
       for (const block of m.message.content) {
         if (block.type !== 'tool_result') continue;
-        this.log(chat, { t: 'result', id: block.tool_use_id, text: resultText(block.content), error: Boolean(block.is_error) });
+        const images = this.#pictures(chat, block);
+        this.log(chat, { t: 'result', id: block.tool_use_id, text: resultText(block.content), error: Boolean(block.is_error), ...(images.length && { images }) });
       }
-    } else if (m.type === 'result' && m.is_error && !run.stopped) {
-      const text = m.errors?.join('\n') || m.result || `Claude stopped early (${m.subtype}).`;
+    } else if (m.type === 'result') this.#finish(chat, run, m);
+  }
+
+  #system(chat, run, m) {
+    if (m.subtype === 'init') {
+      if (m.session_id !== chat.sessionId) {
+        chat.sessionId = m.session_id;
+        this.store.save(chat);
+      }
+      if (!run.met) {
+        run.met = true;
+        this.#learn(run);
+        if (chat.mode === 'auto' && m.permissionMode && m.permissionMode !== 'auto') {
+          this.log(chat, { t: 'note', text: 'Auto mode isn\'t available with this model or account, so Claude asks before acting.' });
+        }
+      }
+      if (m.permissionMode) this.#sync(chat, m.permissionMode);
+    } else if (m.subtype === 'status' && m.permissionMode) this.#sync(chat, m.permissionMode);
+    else if (m.subtype === 'background_tasks_changed') {
+      run.tasks = m.tasks.map((t) => ({ id: t.task_id, text: t.description }));
+      this.emit({ type: 'background', chat: chat.id, tasks: run.tasks });
+      if (!run.running) this.#rest(chat, run);
+    } else if (m.subtype === 'local_command_output' && m.content) {
+      run.spoke = true;
+      this.log(chat, { t: 'text', text: m.content });
+    } else if (m.subtype === 'compact_boundary') this.log(chat, { t: 'note', text: 'Earlier messages were summarized to make room.' });
+  }
+
+  // Claude Code changes the mode itself too, such as when a plan is approved.
+  #sync(chat, mode) {
+    if (!MODES.includes(mode) || chat.mode === mode) return;
+    chat.mode = mode;
+    this.store.save(chat);
+    this.emit({ type: 'chats' });
+  }
+
+  #pictures(chat, block) {
+    if (!Array.isArray(block.content)) return [];
+    const made = [];
+    // A picture Claude read from disk already has a path, and is shown from there.
+    if (this.store.events(chat.id).findLast((e) => e.t === 'tool' && e.id === block.tool_use_id)?.name === 'Read') return made;
+    for (const { type, source } of block.content) {
+      const ext = type === 'image' && source?.type === 'base64' && PICTURES[source.media_type];
+      if (!ext) continue;
+      const dir = join(this.media, chat.id);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const path = join(dir, `${randomUUID()}.${ext}`);
+      writeFileSync(path, Buffer.from(source.data, 'base64'), { mode: 0o600 });
+      made.push(path);
+    }
+    return made;
+  }
+
+  #finish(chat, run, m) {
+    if (m.is_error && !run.stopped) {
       run.failed = true;
-      this.log(chat, { t: 'error', text });
+      this.log(chat, { t: 'error', text: m.errors?.join('\n') || m.result || `Claude stopped early (${m.subtype}).` });
+    } else if (!m.is_error && !run.spoke && m.result?.trim()) this.log(chat, { t: 'text', text: m.result });
+    run.partial = '';
+    delete chat.resumeAt;
+    this.store.save(chat);
+    this.#measure(chat, run);
+    clearTimeout(run.force);
+    const next = run.stopped ? undefined : run.queue.shift();
+    run.stopped = false;
+    if (next) this.#deliver(chat, run, next); else this.#running(chat, run, false);
+  }
+
+  async #learn(run) {
+    try {
+      const [models, commands] = await Promise.all([run.stream.supportedModels(), run.stream.supportedCommands()]);
+      this.offers = {
+        models: models.map((x) => ({ value: x.value === 'default' ? '' : x.value, name: x.displayName })),
+        commands: commands.map((x) => ({ name: x.name, text: x.description ?? '', hint: x.argumentHint || '' })),
+      };
+      writeFileSync(this.cache, JSON.stringify(this.offers), { mode: 0o600 });
+      this.emit({ type: 'offers' });
+    } catch { /* the menus keep what they had */ }
+  }
+
+  async #measure(chat, run) {
+    try {
+      const { percentage } = await run.stream.getContextUsage({ detail: 'summary' });
+      if (!this.store.get(chat.id) || run.closed) return;
+      chat.context = Math.round(percentage);
+      this.store.save(chat);
+      this.emit({ type: 'context', chat: chat.id, percent: chat.context });
+    } catch { /* only a nicety */ }
+    try {
+      // The SDK marks this one as unstable, so anything unexpected means "unknown".
+      const { rate_limits: limits } = await run.stream.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+      const row = (name, x) => (typeof x?.utilization === 'number' ? [{ name, percent: Math.round(x.utilization), resets: x.resets_at }] : []);
+      if (limits) this.limits = [...row('5 hours', limits.five_hour), ...row('This week', limits.seven_day)];
+    } catch { /* same */ }
+  }
+
+  // New settings reach a session that is already open.
+  async apply(chat, next) {
+    const run = this.live.get(chat.id);
+    if (!run?.stream) return;
+    try {
+      if (next.mode !== undefined) await run.stream.setPermissionMode(next.mode);
+      if (next.model !== undefined) await run.stream.setModel(next.model || undefined);
+      if (next.effort !== undefined) await run.stream.applyFlagSettings({ effortLevel: next.effort || null });
+    } catch (err) {
+      throw new HttpError(400, `Claude didn't accept that: ${err.message}`);
     }
   }
 
-  #request(chat, run, tool, input, { signal, suggestions }) {
+  #request(chat, run, name, input, { signal, suggestions }) {
     return new Promise((resolve) => {
       const id = randomUUID();
       const settle = (event, answer) => {
@@ -158,22 +339,25 @@ export class Runner {
         resolve(answer);
       };
       const cancel = () => settle({ decision: 'cancelled' }, { behavior: 'deny', message: 'The user stopped this.' });
-      run.pending.set(id, { tool, input, suggestions, settle, cancel });
+      run.pending.set(id, { tool: name, input, suggestions, settle, cancel });
       signal?.addEventListener('abort', cancel, { once: true });
-      this.log(chat, tool === 'AskUserQuestion'
+      this.log(chat, name === 'AskUserQuestion'
         ? { t: 'ask', id, questions: input.questions }
-        : { t: 'perm', id, tool, input, canAlways: Boolean(suggestions?.length) });
+        : { t: 'perm', id, tool: name, input, canAlways: name !== 'ExitPlanMode' && Boolean(suggestions?.length) });
     });
   }
 
   answer(chat, id, { decision, message, answers }) {
-    const request = this.active.get(chat.id)?.pending.get(id);
+    const request = this.live.get(chat.id)?.pending.get(id);
     if (!request) return false;
     const { input, suggestions, settle } = request;
     if (decision === 'deny') {
       settle({ decision, message }, { behavior: 'deny', message: message || 'The user said no.' });
     } else if (request.tool === 'AskUserQuestion') {
       settle({ decision: 'answered', answers }, { behavior: 'allow', updatedInput: { questions: input.questions, answers } });
+    } else if (request.tool === 'ExitPlanMode') {
+      // An approved plan is carried out in Auto mode.
+      settle({ decision: 'allow' }, { behavior: 'allow', updatedInput: input, updatedPermissions: [{ type: 'setMode', mode: 'auto', destination: 'session' }] });
     } else {
       const always = decision === 'always' && suggestions?.length;
       settle(
@@ -184,16 +368,61 @@ export class Runner {
     return true;
   }
 
+  // Stops the reply. Background commands such as dev servers keep running.
   stop(chatId) {
-    const run = this.active.get(chatId);
-    if (!run || run.stopped) return;
+    const run = this.live.get(chatId);
+    if (!run?.running || run.stopped) return;
     run.stopped = true;
     run.queue.length = 0;
     this.log(this.store.get(chatId), { t: 'stopped' });
-    run.abort?.abort();
+    for (const request of [...run.pending.values()]) request.cancel();
+    const force = () => run.abort.abort();
+    if (!run.stream?.interrupt) return force();
+    run.force = setTimeout(force, 8000);
+    run.stream.interrupt().catch(force);
+  }
+
+  async stopTask(chatId, task) {
+    await this.live.get(chatId)?.stream?.stopTask?.(task);
+  }
+
+  // Ends the session, and with it everything it runs in the background.
+  close(chatId) {
+    const run = this.live.get(chatId);
+    if (!run) return Promise.resolve();
+    run.closed = true;
+    const ended = new Promise((resolve) => { run.ended = resolve; });
+    run.inbox.close();
+    if (run.stream?.close) run.stream.close();
+    run.abort.abort();
+    this.live.delete(chatId);
+    return Promise.race([ended, new Promise((resolve) => { setTimeout(resolve, 3000); })]);
+  }
+
+  // Goes back to just before a message: always the conversation, and if asked, the files.
+  async rewind(chat, seq, files) {
+    const event = this.store.events(chat.id).find((e) => e.seq === seq && e.t === 'user');
+    if (!event?.uuid || event.after === undefined) throw new HttpError(400, 'This message is too old to go back to.');
+    if (this.state(chat.id).running) throw new HttpError(409, 'Stop Claude first.');
+    if (files && chat.sessionId) {
+      const run = this.live.get(chat.id) ?? this.#open(chat);
+      const result = await run.stream?.rewindFiles(event.uuid);
+      if (!result?.canRewind) throw new HttpError(409, `The files couldn't be restored. ${result?.error ?? ''}`.trim());
+    }
+    await this.close(chat.id);
+    if (event.after) { chat.resumeAt = event.after; chat.last = event.after; } else { delete chat.sessionId; delete chat.resumeAt; delete chat.last; }
+    delete chat.context;
+    this.store.truncate(chat, seq);
+    this.emit({ type: 'reload', chat: chat.id });
+    return { text: event.text, files: event.files ?? [] };
+  }
+
+  forget(chatId) {
+    this.close(chatId);
+    rmSync(join(this.media, chatId), { recursive: true, force: true });
   }
 
   stopAll() {
-    for (const id of [...this.active.keys()]) this.stop(id);
+    for (const id of [...this.live.keys()]) { this.stop(id); this.close(id); }
   }
 }

@@ -6,11 +6,13 @@ import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Auth } from './auth.js';
 import { Bridge } from './bridge.js';
-import { Files } from './files.js';
+import { Files, kindOf } from './files.js';
 import { hardware } from './hardware.js';
 import { HttpError, cookie, json, readJson } from './http.js';
-import { MODES, Runner } from './runner.js';
+import { Projects } from './projects.js';
+import { EFFORTS, MODES, Runner } from './runner.js';
 import { Screen } from './screen.js';
+import { Sites } from './sites.js';
 import { Store, openRequests } from './store.js';
 import { Terminals } from './terminals.js';
 
@@ -23,11 +25,11 @@ const VENDOR = {
   '/vendor/purify.js': 'dompurify/dist/purify.es.mjs',
 };
 const NOVNC = /^\/vendor\/novnc\/((?:core|vendor)\/[\w/-]+\.js)$/;
-const PAGES = ['/index.html', '/app.js', '/style.css', '/icon.svg'];
+const PAGES = ['/index.html', '/app.js', '/panel.js', '/style.css', '/icon.svg'];
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 const SECURITY = {
   // img-src has no outside hosts, so a reply can't leak data through an image link.
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; font-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -35,7 +37,7 @@ const SECURITY = {
 const COOKIE = 'myai';
 const FS_ERRORS = { ENOENT: [404, 'That file or folder doesn\'t exist.'], EACCES: [403, 'You don\'t have permission for that.'], EPERM: [403, 'You don\'t have permission for that.'], ENOTDIR: [400, 'That is not a folder.'], EISDIR: [400, 'That is a folder.'], ENOSPC: [507, 'The disk is full.'], EROFS: [403, 'That disk is read-only.'] };
 
-export function createApp({ dataDir, home = os.homedir(), workspace = join(home, 'myai-workspace'), query, secure = true }) {
+export function createApp({ dataDir, home = os.homedir(), workspace = join(home, 'myai-workspace'), query, secure = true, tls, sitePorts = [0, 0, 0], ownPorts = [] }) {
   mkdirSync(workspace, { recursive: true });
   const auth = new Auth(dataDir);
   const store = new Store(dataDir);
@@ -56,13 +58,33 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     }
   };
 
-  const runner = new Runner({ store, emit, query, workspace });
+  const projects = new Projects({ store, workspace, files });
+  const sites = new Sites({ allowed: (token) => auth.verify(token) === 'user', tls, ports: sitePorts, home, avoid: ownPorts });
+  const inFolder = (cwd, path) => files.path(/^[~/]/.test(path) ? path : join(cwd, path));
+  const show = {
+    async file(cwd, path) {
+      const full = inFolder(cwd, path);
+      if (!(await stat(full)).isFile()) throw new Error('That is not a file.');
+      return { t: 'show', path: full, kind: kindOf(full) };
+    },
+    async site(cwd, { port, path }) {
+      if (path) {
+        const full = inFolder(cwd, path);
+        if (kindOf(full) !== 'html') throw new Error('Give the path of an HTML file.');
+        await sites.open({ file: full });
+        return { t: 'site', path: full };
+      }
+      await sites.open({ port });
+      return { t: 'site', port };
+    },
+  };
+  const runner = new Runner({ store, emit, query, workspace, dataDir, show });
   const bridge = new Bridge({ store, emit });
   const terminals = new Terminals({ emit, home });
   const screen = new Screen({ home });
 
   const view = (chat) => ({
-    id: chat.id, title: chat.title, kind: chat.kind, updated: chat.updated, cwd: chat.cwd || workspace, mode: chat.mode || 'default', model: chat.model || '', pinned: Boolean(chat.pinned),
+    id: chat.id, title: chat.title, kind: chat.kind, updated: chat.updated, cwd: chat.cwd || workspace, mode: chat.mode || 'default', model: chat.model || '', effort: chat.effort || '', context: chat.context ?? null, pinned: Boolean(chat.pinned),
     ...(chat.kind === 'bridge' ? { online: bridge.online(chat.id) } : runner.state(chat.id)),
   });
   const chatFor = (id, role) => {
@@ -85,6 +107,10 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       if (typeof body.model !== 'string' || !/^[\w.:[\]-]{0,80}$/.test(body.model)) throw new HttpError(400, 'Unknown model.');
       out.model = body.model;
     }
+    if (body.effort !== undefined) {
+      if (!EFFORTS.includes(body.effort)) throw new HttpError(400, 'Unknown effort.');
+      out.effort = body.effort;
+    }
     if (body.cwd !== undefined) {
       out.cwd = files.path(body.cwd || workspace);
       if (!(await stat(out.cwd)).isDirectory()) throw new HttpError(400, 'That is not a folder.');
@@ -97,7 +123,7 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
 
     ['GET', '/api/chats', 'any', ({ role }) => store.list().filter((c) => role === 'user' || c.kind === 'bridge').map(view)],
     ['POST', '/api/chats', 'user', async ({ body }) => {
-      const chat = store.create({ kind: body.kind === 'bridge' ? 'bridge' : 'local', ...await settings(body) });
+      const chat = store.create({ kind: body.kind === 'bridge' ? 'bridge' : 'local', mode: 'auto', ...await settings(body) });
       emit({ type: 'chats' });
       return view(chat);
     }],
@@ -118,7 +144,13 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       const chat = chatFor(params.id, 'user');
       const next = await settings(body);
       // Claude Code keeps sessions per folder, so a new folder means a new session.
-      if (next.cwd && next.cwd !== (chat.cwd || workspace)) delete chat.sessionId;
+      if (next.cwd && next.cwd !== (chat.cwd || workspace)) {
+        if (runner.state(chat.id).running) throw new HttpError(409, 'Stop Claude first.');
+        await runner.close(chat.id);
+        for (const key of ['sessionId', 'resumeAt', 'last', 'context']) delete chat[key];
+        for (const e of store.events(chat.id)) if (e.t === 'user') delete e.uuid;
+        store.rewrite(chat);
+      } else await runner.apply(chat, next);
       Object.assign(chat, next);
       store.save(chat);
       emit({ type: 'chats' });
@@ -127,6 +159,7 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     ['DELETE', '/api/chats/:id', 'user', ({ params }) => {
       const chat = chatFor(params.id, 'user');
       if (runner.state(chat.id).running) throw new HttpError(409, 'Stop Claude first.');
+      runner.forget(chat.id);
       store.remove(chat.id);
       emit({ type: 'chats' });
       return {};
@@ -152,6 +185,20 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       return {};
     }],
     ['POST', '/api/chats/:id/stop', 'user', ({ params }) => { runner.stop(chatFor(params.id, 'user').id); return {}; }],
+    ['POST', '/api/chats/:id/stop-task', 'user', async ({ params, body }) => { await runner.stopTask(chatFor(params.id, 'user').id, String(body.task)); return {}; }],
+    ['POST', '/api/chats/:id/rewind', 'user', ({ params, body }) => runner.rewind(chatFor(params.id, 'user'), body.seq, body.files === true)],
+    ['GET', '/api/claude', 'user', () => ({ ...runner.offers, limits: runner.limits })],
+
+    ['GET', '/api/projects', 'user', () => projects.list()],
+    ['POST', '/api/projects', 'user', ({ body }) => projects.create(body)],
+    ['GET', '/api/find', 'user', ({ search }) => projects.find(search.get('cwd') || workspace, search.get('q'))],
+    ['GET', '/api/changes', 'user', ({ search }) => projects.changes(search.get('cwd') || workspace)],
+    ['POST', '/api/changes/track', 'user', ({ body }) => projects.track(body.cwd)],
+    ['POST', '/api/changes/commit', 'user', ({ body }) => projects.commit(body.cwd, body.message)],
+    ['POST', '/api/changes/undo', 'user', ({ body }) => projects.undo(body.cwd, body.path)],
+
+    ['GET', '/api/sites', 'user', () => sites.list()],
+    ['POST', '/api/sites', 'user', ({ body }) => sites.open(body.path ? { file: files.path(body.path) } : { port: body.port })],
 
     ['POST', '/api/bridge/connect', 'agent', ({ body }) => view(bridge.connect(body.name))],
     ['POST', '/api/bridge/:id/say', 'agent', ({ params, body }) => ({ seq: bridge.say(bridge.chat(params.id), body.text).seq })],
@@ -162,12 +209,13 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
 
     ['GET', '/api/files', 'user', ({ search }) => files.list(search.get('path'))],
     ['GET', '/api/files/read', 'user', ({ search }) => files.read(search.get('path'))],
+    ['POST', '/api/files/check', 'user', ({ body }) => files.check(body.cwd || workspace, body.names)],
     ['POST', '/api/files/write', 'user', ({ body }) => files.write(body.path, body.text, body.mtime)],
     ['POST', '/api/files/mkdir', 'user', ({ body }) => files.mkdir(body.path)],
     ['POST', '/api/files/move', 'user', ({ body }) => files.move(body.from, body.to)],
     ['POST', '/api/files/trash', 'user', ({ body }) => files.remove(body.path)],
     ['PUT', '/api/files/upload', 'user', ({ search, req }) => files.upload(search.get('dir') || join(workspace, 'uploads'), search.get('name'), req)],
-    ['GET', '/api/files/download', 'user', async ({ search, res }) => { await files.download(search.get('path'), res, search.has('inline')); }],
+    ['GET', '/api/files/download', 'user', async ({ search, req, res }) => { await files.download(search.get('path'), res, search.has('inline'), req); }],
 
     ['GET', '/api/files/preview', 'user', async ({ search, res }) => { await files.preview(search.get('path'), res); }],
 
@@ -230,6 +278,9 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     const path = url.pathname;
 
     if (!path.startsWith('/api/')) return asset(req, res, path);
+    // Sites shown in the preview share this host name, so their requests carry the
+    // sign-in. Browsers say where a request comes from; only this page's own count.
+    if (['same-site', 'cross-site'].includes(req.headers['sec-fetch-site'])) throw new HttpError(403, 'Blocked a request from another site.');
 
     // Only this site's own pages (or a non-browser client) may change things.
     const { origin, host } = req.headers;
@@ -270,6 +321,8 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
         : VENDOR[page] && join(ROOT, 'node_modules', VENDOR[page]);
     if (!file) throw new HttpError(404, 'Not found.');
     const data = await readFile(file);
+    const name = /^[\w.-]+/.exec(req.headers.host ?? '')?.[0];
+    if (page === '/index.html' && name) res.setHeader('Content-Security-Policy', SECURITY['Content-Security-Policy'].replace("frame-src 'self'", `frame-src 'self' ${secure ? 'https' : 'http'}://${name}:*`));
     res.writeHead(200, { 'Content-Type': TYPES[extname(file)], 'Content-Length': data.length, 'Cache-Control': 'no-cache' });
     res.end(req.method === 'HEAD' ? undefined : data);
   }
@@ -303,6 +356,7 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
     close() {
       clearInterval(beat);
       screen.close();
+      sites.close();
       runner.stopAll();
       bridge.close();
       terminals.closeAll();

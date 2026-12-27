@@ -2,6 +2,7 @@ import { marked } from '/vendor/marked.js';
 import DOMPurify from '/vendor/purify.js';
 import { Terminal } from '/vendor/xterm.mjs';
 import { FitAddon } from '/vendor/addon-fit.mjs';
+import { compare, count, createPanel, drawLines } from '/panel.js';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...children) => {
@@ -12,6 +13,13 @@ const el = (tag, props = {}, ...children) => {
 const q = encodeURIComponent;
 // The demo swaps this out, because it has no server behind it.
 const fileUrl = globalThis.myaiFileUrl ?? ((kind, path) => `/api/files/${kind}path=${q(path)}`);
+
+// What a new chat starts with. Remembered from last time.
+let setup = { cwd: '', mode: 'auto', model: '', effort: '' };
+try { setup = { ...setup, ...JSON.parse(localStorage.getItem('setup')) }; } catch { /* start fresh */ }
+const remember = (next) => { Object.assign(setup, next); localStorage.setItem('setup', JSON.stringify(setup)); };
+const cwd = () => chat?.cwd || setup.cwd || me.workspace;
+let panel, offers = { models: [], commands: [] }, projects = [];
 
 let me, chats = [], chat = null, tab = 'chat', attached = [], source;
 
@@ -96,11 +104,129 @@ function reply(text) {
     pre.replaceWith(box);
     box.append(pre, copyButton(pre.textContent));
   });
-  return el('div', { className: 'reply' }, body, copyButton(text));
+  const node = el('div', { className: 'reply' }, body, copyButton(text));
+  if (me.role === 'user') connect(body, node);
+  return node;
 }
+
+// ---------- files and sites mentioned in a chat ----------
+
+// Asks the PC which of these names are real files, many at a time.
+let asked = new Map(), asking;
+function check(name) {
+  const at = cwd(), key = `${at}\n${name}`;
+  if (!asked.has(key)) {
+    let done;
+    asked.set(key, Object.assign(new Promise((r) => { done = r; }), { at, name, done: (v) => done(v) }));
+    asking ??= setTimeout(async () => {
+      const all = [...asked.values()];
+      asked = new Map(); asking = undefined;
+      for (const dir of new Set(all.map((x) => x.at))) {
+        const mine = all.filter((x) => x.at === dir);
+        for (let i = 0; i < mine.length; i += 200) {
+          const part = mine.slice(i, i + 200);
+          const found = await post('/api/files/check', { cwd: dir, names: part.map((x) => x.name) }).catch(() => ({}));
+          for (const x of part) x.done(found[x.name]);
+        }
+      }
+    }, 30);
+  }
+  return asked.get(key);
+}
+function openPath({ path, kind }, line) {
+  if (kind === 'image') return look(path);
+  if (kind === 'folder') return panel.openFiles(path);
+  if (kind === 'html') return panel.openSite({ path });
+  return panel.openFile(path, line);
+}
+const thumb = (path, big) => {
+  const node = el('button', { type: 'button', className: `thumb${big ? ' big' : ''}`, title: short(path), ariaLabel: `Enlarge ${path.split('/').at(-1)}`, onclick: () => look(path) }, el('img', { src: fileUrl('download?inline&', path), alt: '', loading: 'lazy' }));
+  node.dataset.look = path;
+  // Pictures arrive after their message, so keep the newest text in view.
+  node.firstChild.onload = () => { if (nearBottom(500)) toBottom(); };
+  return node;
+};
+const LOCAL = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{4,5})(?:\/|$)/;
+const NAME = /(?:~|\.{1,2})?(?:\/[\w.@+-]+)+\/?|[\w@+-][\w.@+-]*(?:\/[\w.@+-]+)*\.[A-Za-z]\w{0,7}/g;
+const fileLink = (hit, content, line) => el('button', { type: 'button', className: 'link', title: hit.path, onclick: () => openPath(hit, line) }, content);
+
+// Turns file names and localhost addresses in a reply into things you can open.
+// Files are often named before Claude has made them. Look again when it finishes.
+let missing = [];
+function lookAgain() { const list = missing; missing = []; for (const retry of list) retry(); }
+function connect(body, reply) {
+  const pictures = new Set();
+  const found = async (name, use) => {
+    const [, bare, line] = /^(.*?)(?::(\d+)(?:[:-]\d+)?)?$/.exec(name), hit = await check(bare);
+    if (!hit) { if (chat?.running && missing.length < 500) missing.push(() => { if (body.isConnected) found(name, use); }); return; }
+    use(hit, line && Number(line));
+    if (hit.kind === 'image' && !pictures.has(hit.path) && pictures.size < 12) {
+      if (!pictures.size) reply.insertBefore(el('div', { className: 'gallery' }), reply.lastChild);
+      pictures.add(hit.path);
+      reply.querySelector('.gallery').append(thumb(hit.path));
+    }
+  };
+  body.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') ?? '';
+    if (/^(https?|data):/.test(src)) return;
+    img.remove();
+    found(decode(src), () => {});
+  });
+  body.querySelectorAll('a[href]').forEach((a) => {
+    const href = a.getAttribute('href'), port = LOCAL.exec(href)?.[1];
+    if (port) a.onclick = (e) => { e.preventDefault(); panel.openSite({ port: Number(port) }); };
+    else if (!/^[a-z][\w+.-]*:|^#/i.test(href)) { a.onclick = (e) => e.preventDefault(); found(decode(href), (hit, line) => { a.onclick = (e) => { e.preventDefault(); openPath(hit, line); }; }); }
+  });
+  body.querySelectorAll('code').forEach((code) => {
+    if (code.closest('pre, a') || code.textContent.length > 300) return;
+    const port = LOCAL.exec(code.textContent)?.[1];
+    if (port) { const b = el('button', { type: 'button', className: 'link', onclick: () => panel.openSite({ port: Number(port) }) }); code.replaceWith(b); b.append(code); } else if (/[./]/.test(code.textContent) && /\w/.test(code.textContent)) found(code.textContent, (hit, line) => { const b = fileLink(hit, '', line); code.replaceWith(b); b.append(code); });
+  });
+  const walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT), texts = [];
+  while (walk.nextNode()) if (!walk.currentNode.parentElement.closest('pre, code, a')) texts.push(walk.currentNode);
+  for (const node of texts) {
+    for (const m of [...node.data.matchAll(NAME)].slice(0, 40)) {
+      const name = m[0].replace(/[.]+$/, '');
+      found(name, (hit) => {
+        // The text may have been split by an earlier link, so look for it again.
+        const w = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        while (w.nextNode()) {
+          const at = w.currentNode.data.indexOf(name);
+          if (at < 0 || w.currentNode.parentElement.closest('pre, code, a, .link')) continue;
+          const rest = w.currentNode.splitText(at);
+          rest.splitText(name.length);
+          rest.replaceWith(fileLink(hit, name));
+          return;
+        }
+      });
+    }
+  }
+}
+const decode = (s) => { try { return decodeURI(s); } catch { return s; } };
+
+// A photo, full size. Goes through all photos in the chat.
+let looking;
+function look(path) {
+  looking = path;
+  const all = looks(), i = all.indexOf(path);
+  $('lightbox').querySelector('img').src = fileUrl('download?inline&', path);
+  $('lightbox').querySelector('img').alt = path.split('/').at(-1);
+  $('look-save').href = fileUrl('download?', path);
+  $('look-back').hidden = $('look-next').hidden = i < 0 || all.length < 2;
+  $('look-back').disabled = i <= 0;
+  $('look-next').disabled = i === all.length - 1;
+  if (!$('lightbox').open) $('lightbox').showModal();
+}
+const looks = () => [...new Set([...document.querySelectorAll('#log [data-look]')].map((n) => n.dataset.look))];
+const step = (by) => { const all = looks(), next = all[all.indexOf(looking) + by]; if (next && all.includes(looking)) look(next); };
+$('look-back').addEventListener('click', () => step(-1));
+$('look-next').addEventListener('click', () => step(1));
+$('look-close').addEventListener('click', () => $('lightbox').close());
+$('lightbox').addEventListener('click', (e) => { if (e.target === $('lightbox')) $('lightbox').close(); });
+$('lightbox').addEventListener('keydown', (e) => { if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1); });
 const markdown = (text) => el('div', {
   className: 'md',
-  innerHTML: DOMPurify.sanitize(marked.parse(text, { gfm: true, breaks: true }), { FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select'], FORBID_ATTR: ['style', 'class', 'id'] }),
+  innerHTML: DOMPurify.sanitize(marked.parse(text, { gfm: true, breaks: true }).replace(/<input (checked="" )?[^>]*type="checkbox"[^>]*>/g, (_, on) => (on ? '☑ ' : '☐ ')), { FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select'], FORBID_ATTR: ['style', 'class', 'id'] }),
 });
 
 // ---------- sign in ----------
@@ -132,6 +258,7 @@ async function start() {
   $('app').hidden = false;
   $('who').textContent = me.role === 'agent' ? 'Signed in as Claude' : me.host;
   document.querySelectorAll('[data-user]').forEach((n) => { n.hidden = me.role === 'agent'; });
+  if (me.role === 'user') await Promise.all([loadOffers(), loadProjects()]).catch((err) => toast(err.message));
   await loadChats();
   openTab('chat');
   const last = localStorage.getItem('chat');
@@ -166,6 +293,7 @@ function listen() {
     if (m.type === 'term') return termOutput(m);
     if (m.type === 'term-exit') return termExit(m.id);
     if (m.type === 'chats') return void loadChats().catch(() => {});
+    if (m.type === 'offers') return void (me.role === 'user' && loadOffers().catch(() => {}));
     const item = chats.find((c) => c.id === m.chat);
     if (item && m.type === 'state') item.running = m.running;
     if (item && m.type === 'online') item.online = m.online;
@@ -173,9 +301,12 @@ function listen() {
     if (item) notify(item, m);
     if (m.type !== 'delta') renderList();
     if (!chat || m.chat !== chat.id) return;
+    if (m.type === 'reload') return void openChat(m.chat, true).catch(() => {});
+    if (m.type === 'context') { chat.context = m.percent; renderBar(); }
+    if (m.type === 'background') { chat.background = m.tasks; renderBar(); }
     if (m.type === 'event') addEvent(m.event);
     if (m.type === 'delta') { chat.partial += m.text; drawPartial(); }
-    if (m.type === 'state') { chat.running = m.running; if (!m.running) { chat.partial = ''; drawPartial(); } renderBar(); }
+    if (m.type === 'state') { chat.running = m.running; if (!m.running) { chat.partial = ''; drawPartial(); panel.refresh(); lookAgain(); } renderBar(); drawTodo(); }
     if (m.type === 'online') { chat.online = m.online; renderBar(); }
   };
 }
@@ -246,7 +377,7 @@ async function openChat(id, keepScroll) {
   if (ticket !== opening) return;
   const switching = chat?.id !== id;
   chat = { ...next, partial: next.partial ?? '' };
-  if (switching) { attached = []; renderAttached(); $('text').value = localStorage.getItem(`draft:${id}`) ?? ''; grow(); }
+  if (switching) { panel.reset(); attached = []; renderAttached(); $('text').value = localStorage.getItem(`draft:${id}`) ?? ''; grow(); }
   localStorage.setItem('chat', id);
   renderChat(keepScroll);
   renderList();
@@ -260,35 +391,43 @@ function renderBar() {
   $('chat-pin').textContent = chat?.pinned ? 'Unpin' : 'Pin';
   // With no chat open, sending a message starts one.
   $('composer').hidden = !chat && agent;
+  const bridge = chat?.kind === 'bridge', now = chat ?? setup;
+  $('local-options').hidden = bridge || agent;
+  $('mode').value = now.mode;
+  $('mode').classList.toggle('full', now.mode === 'bypassPermissions');
+  if (![...$('model').options].some((o) => o.value === now.model)) $('model').append(el('option', { value: now.model, textContent: now.model }));
+  $('model').value = now.model;
+  $('effort').value = now.effort;
+  $('folder').textContent = cwd() === me.workspace ? 'No project' : cwd() === me.home ? '~' : cwd().split('/').at(-1) || '/';
+  $('folder').title = `Claude works in ${cwd()}`;
+  $('panel-open').hidden = agent || bridge || !chat;
+  $('chat-context').hidden = chat?.context == null;
+  $('chat-context').textContent = `${chat?.context}% full`;
+  $('chat-tasks').hidden = !chat?.background?.length;
+  $('chat-tasks').textContent = `${chat?.background?.length} in background`;
   if (!chat) {
     $('chat-status').textContent = '';
-    $('stop').hidden = $('local-options').hidden = true;
+    $('stop').hidden = true;
     $('text').placeholder = 'Message Claude';
     return;
   }
-  const bridge = chat.kind === 'bridge';
   $('chat-status').textContent = bridge ? (agent ? 'You are replying as Claude' : chat.online ? 'Claude is connected' : 'Claude is away') : chat.running ? 'Working…' : '';
   $('stop').hidden = bridge || !chat.running;
-  $('local-options').hidden = bridge;
-  $('mode').value = chat.mode;
-  $('mode').classList.toggle('full', chat.mode === 'bypassPermissions');
-  if (![...$('model').options].some((o) => o.value === chat.model)) $('model').append(el('option', { value: chat.model, textContent: chat.model }));
-  $('model').value = chat.model;
-  $('folder').textContent = chat.cwd === me.home ? '~' : chat.cwd.split('/').at(-1) || '/';
-  $('folder').title = `Claude works in ${chat.cwd}`;
   $('text').placeholder = agent ? 'Reply as Claude' : 'Message Claude';
 }
 
-const nearBottom = () => $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight < 120;
+const nearBottom = (room = 120) => $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight < room;
 const toBottom = () => { $('log').scrollTop = $('log').scrollHeight; };
 
 function renderChat(keepScroll) {
   const top = $('log').scrollTop, stick = !keepScroll || nearBottom();
   $('log').replaceChildren();
   renderBar();
+  drawTodo();
   if (!chat) {
-    $('log').append(el('div', { className: 'empty' }, el('h2', { textContent: me.role === 'agent' ? 'Choose a chat to reply in' : 'What should Claude work on?' }),
-      el('p', { textContent: me.role === 'agent' ? 'Only connected chats are listed for this sign-in.' : 'Write a message to start a chat, or open one from the list.' })));
+    $('log').append(me.role === 'agent'
+      ? el('div', { className: 'empty' }, el('h2', { textContent: 'Choose a chat to reply in' }), el('p', { textContent: 'Only connected chats are listed for this sign-in.' }))
+      : startPage());
     return;
   }
   if (!chat.events.length) {
@@ -311,7 +450,104 @@ function addEvent(e) {
   $('partial')?.remove();
   drawEvent(e);
   drawPartial();
+  if (['tool', 'result', 'user'].includes(e.t)) drawTodo();
+  // On a wide screen there is room to open the site right away.
+  if (e.t === 'site' && me.role === 'user' && tab === 'chat' && matchMedia('(min-width: 1000px)').matches) panel.openSite(e.port ? { port: e.port } : { path: e.path });
   if (stick) toBottom();
+}
+
+// ---------- to-do list ----------
+
+function todos() {
+  let list = [];
+  for (const e of chat?.events ?? []) {
+    if (e.t !== 'tool' || e.sub) continue;
+    if (e.name === 'TodoWrite') list = (e.input.todos ?? []).map((x) => ({ text: x.content, status: x.status }));
+    if (e.name === 'TaskCreate') {
+      const said = chat.events.find((r) => r.t === 'result' && r.id === e.id)?.text;
+      if (list.length && list.every((x) => x.status === 'completed')) list = [];
+      list.push({ id: /#(\d+)/.exec(said)?.[1] ?? String(list.length + 1), text: e.input.subject, status: 'pending' });
+    }
+    if (e.name === 'TaskUpdate') {
+      const item = list.find((x) => x.id === String(e.input.taskId));
+      if (item && e.input.status === 'deleted') list = list.filter((x) => x !== item);
+      else if (item) { item.status = e.input.status ?? item.status; item.text = e.input.subject ?? item.text; }
+    }
+  }
+  return list;
+}
+function drawTodo() {
+  const list = todos(), done = list.filter((x) => x.status === 'completed').length;
+  // Once everything is finished and Claude rests, it only takes up space.
+  $('todo').hidden = !list.length || (done === list.length && !chat.running);
+  const now = list.find((x) => x.status === 'in_progress');
+  $('todo').querySelector('summary').textContent = `${done} of ${list.length} done${now ? `. Now: ${now.text}` : ''}`;
+  $('todo').querySelector('ul').replaceChildren(...list.map((x) => el('li', { className: x.status, textContent: x.text })));
+}
+
+// ---------- starting something new ----------
+
+async function loadOffers() {
+  offers = await api('/api/claude');
+  if (offers.models.length) { $('model').replaceChildren(...offers.models.map((m) => el('option', { value: m.value, textContent: m.value ? m.name : 'Model' }))); renderBar(); }
+}
+async function loadProjects() { projects = await api('/api/projects'); }
+
+function choose(path) {
+  remember({ cwd: path === me.workspace ? '' : path });
+  renderChat();
+  $('text').focus();
+}
+function startPage() {
+  const card = (path, name, hint) => {
+    const b = el('button', { type: 'button', onclick: () => choose(path) }, el('strong', { textContent: name }), el('small', { textContent: hint }));
+    b.setAttribute('aria-pressed', path === cwd());
+    return b;
+  };
+  const act = (fn) => async () => { try { await fn(); } catch (err) { toast(err.message); } };
+  const button = (textContent, fn) => el('button', { type: 'button', textContent, onclick: act(fn) });
+  const list = projects.slice(0, 11);
+  if (setup.cwd && !list.some((p) => p.path === setup.cwd)) list.unshift({ path: setup.cwd, name: setup.cwd.split('/').at(-1) || '/' });
+  return el('div', { className: 'start' }, el('h2', { textContent: 'What should Claude work on?' }), el('h3', { textContent: 'Project' }),
+    el('div', { className: 'projects' }, card(me.workspace, 'No project', 'Just ask something'), ...list.map((p) => card(p.path, p.name, short(p.path)))),
+    el('div', { className: 'row' },
+      button('New project', async () => {
+        const name = await ask({ title: 'New project', text: 'Starts from an empty folder, with changes tracked from the beginning.', value: '', ok: 'Create' });
+        if (!name) return;
+        const { path } = await post('/api/projects', { name });
+        await loadProjects();
+        choose(path);
+      }),
+      button('Open a folder', async () => { const path = await pickFolder(setup.cwd || me.home); if (path) choose(path); }),
+      button('Copy from Git', async () => {
+        const url = await ask({ title: 'Copy a project from Git', text: 'Paste its address, for example from GitHub.', value: '', ok: 'Copy' });
+        if (!url) return;
+        toast('Copying the project…');
+        const { path } = await post('/api/projects', { url });
+        await loadProjects();
+        choose(path);
+      })),
+    el('button', { type: 'button', className: 'link', textContent: 'Connect a Claude that runs somewhere else', onclick: act(connectClaude) }));
+}
+
+function pickFolder(from) {
+  let at;
+  const draw = async (path) => {
+    const list = await api(`/api/files?path=${q(path)}`);
+    at = list.path;
+    $('pick-path').textContent = short(at);
+    $('pick-up').disabled = !list.parent;
+    $('pick-up').onclick = () => draw(list.parent).catch((err) => toast(err.message));
+    const inside = list.entries.filter((e) => e.dir && !e.name.startsWith('.'));
+    $('pick-list').replaceChildren(...inside.map((e) => el('button', { type: 'button', className: 'dir', textContent: `${e.name}/`, onclick: () => draw(`${at === '/' ? '' : at}/${e.name}`).catch((err) => toast(err.message)) })), !inside.length && el('p', { className: 'note', textContent: 'No folders in here.' }) || '');
+  };
+  return new Promise((resolve, reject) => {
+    const end = (value) => { $('picker').onclose = null; $('picker').close(); resolve(value); };
+    $('pick-ok').onclick = () => end(at);
+    $('pick-cancel').onclick = () => end(null);
+    $('picker').onclose = () => resolve(null);
+    draw(from).catch(() => draw(me.home)).then(() => $('picker').showModal(), reject);
+  });
 }
 
 let drawing = false;
@@ -331,26 +567,42 @@ function drawPartial() {
 }
 
 function summary(input = {}) {
+  if (input.command && input.description) return input.description;
   const v = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.query ?? input.description ?? '';
-  return short(String(v).split('\n')[0]);
+  const line = String(v).split('\n')[0];
+  return line.startsWith(`${cwd()}/`) ? line.slice(cwd().length + 1) : short(line);
 }
 const details = (input) => (typeof input?.command === 'string' ? input.command : JSON.stringify(input, null, 2));
 
 function drawEvent(e) {
   const log = $('log');
   if (e.t === 'user') {
-    log.append(el('div', { className: 'user' }, e.text, ...(e.files ?? []).map((f) => el('div', {}, el('span', { className: 'file-chip', textContent: short(f) })))));
+    const node = el('div', { className: 'user' }, e.text);
+    log.append(node);
+    for (const f of e.files ?? []) {
+      if (PICTURE.test(f) && me.role === 'user') { if (!node.querySelector('.gallery')) node.append(el('div', { className: 'gallery' })); node.querySelector('.gallery').append(thumb(f)); } else node.append(me.role === 'user' ? el('button', { type: 'button', className: 'link', textContent: short(f), onclick: async () => { const hit = await check(f); if (hit) openPath(hit); else toast('That file is gone.'); } }) : el('div', {}, short(f)));
+    }
+    if (e.uuid && me.role === 'user') log.append(el('div', { className: 'user-row' }, el('button', { type: 'button', textContent: 'Edit', title: 'Go back to this message', onclick: () => goBack(e).catch((err) => toast(err.message)) })));
+  } else if (e.t === 'note') {
+    log.append(el('p', { className: 'note', textContent: e.text }));
+  } else if (e.t === 'show') {
+    log.append(shown(e));
+  } else if (e.t === 'site') {
+    log.append(el('div', { className: 'card' }, el('span', { className: 'grow', textContent: e.port ? `Website on port ${e.port}` : `Page: ${e.path.split('/').at(-1)}` }), el('button', { type: 'button', className: 'primary', textContent: 'Open', onclick: () => panel.openSite(e.port ? { port: e.port } : { path: e.path }) })));
   } else if (e.t === 'text') {
     log.append(reply(e.text));
   } else if (e.t === 'thinking') {
     log.append(el('details', { className: 'thinking' }, el('summary', { textContent: 'Thinking' }), markdown(e.text)));
   } else if (e.t === 'tool') {
-    const node = el('details', { className: 'tool' }, el('summary', {}, `${e.name} `, el('code', { textContent: summary(e.input) })), el('pre', { textContent: details(e.input) }));
-    node.dataset.tool = e.id;
-    log.append(node);
+    if (/^(TodoWrite|Task(Create|Update|List|Get)|ToolSearch)$/.test(e.name)) return;
+    log.append(toolRow(e));
   } else if (e.t === 'result') {
     const node = log.querySelector(`[data-tool="${CSS.escape(e.id)}"]`);
-    if (node && e.text) node.append(el('pre', { textContent: e.text }));
+    const tool = chat.events.find((x) => x.t === 'tool' && x.id === e.id);
+    const seen = [...(e.images ?? []), ...(tool?.name === 'Read' && PICTURE.test(tool.input.file_path) && !e.error ? [tool.input.file_path] : [])];
+    if (node && seen.length && me.role === 'user') node.after(el('div', { className: 'gallery' }, ...seen.map((p) => thumb(p))));
+    // The change itself is already shown, so "file updated" adds nothing.
+    if (node && e.text && (e.error || !['Edit', 'Write', 'MultiEdit'].includes(tool?.name))) node.append(el('pre', { textContent: e.text }));
     if (node && e.error) node.classList.add('failed');
   } else if (e.t === 'perm' || e.t === 'ask') {
     const node = el('div', { className: 'request' });
@@ -366,6 +618,51 @@ function drawEvent(e) {
   } else if (e.t === 'stopped') {
     log.append(el('p', { className: 'note', textContent: 'You stopped Claude.' }));
   }
+}
+
+const PICTURE = /\.(png|jpe?g|gif|webp|avif|svg)$/i;
+
+function toolRow({ id, name, input }) {
+  const file = ['Edit', 'Write', 'MultiEdit', 'Read', 'NotebookEdit'].includes(name) && (input.file_path ?? input.notebook_path);
+  const lines = name === 'Write' ? compare('', input.content ?? '') : name === 'Edit' ? compare(input.old_string ?? '', input.new_string ?? '')
+    : name === 'MultiEdit' ? (input.edits ?? []).flatMap((x) => [...compare(x.old_string, x.new_string), ['@', '']]) : null;
+  const [plus, minus] = lines ? count(lines) : [];
+  const node = el('details', { className: 'tool' }, el('summary', {}, `${name.replace(/^mcp__(.+?)__/, '$1: ')} `, el('code', { textContent: summary(input) }),
+    lines && el('span', { className: 'plus', textContent: `+${plus}` }), minus > 0 && el('span', { className: 'minus', textContent: `−${minus}` })));
+  if (file && me.role === 'user') node.append(el('div', { className: 'row pad' }, el('button', { type: 'button', textContent: 'Open file', onclick: async () => { const hit = await check(file); if (hit) openPath(hit); else toast('That file is gone.'); } })));
+  node.append(lines ? drawLines(el, lines) : el('pre', { textContent: details(input) }));
+  node.dataset.tool = id;
+  return node;
+}
+
+function shown({ path, kind }) {
+  if (me.role !== 'user') return el('p', { className: 'note', textContent: path });
+  const src = fileUrl('download?inline&', path);
+  if (kind === 'image') return el('div', { className: 'shown' }, thumb(path, true));
+  if (kind === 'video' || kind === 'audio') return el('div', { className: 'shown' }, el(kind, { src, controls: true, preload: 'metadata' }));
+  return el('div', { className: 'card' }, el('span', { className: 'grow path', textContent: path.split('/').at(-1), title: path }), el('button', { type: 'button', className: 'primary', textContent: 'Open', onclick: () => openPath({ path, kind }) }));
+}
+
+// Editing an old message takes the chat back to that point.
+async function goBack(e) {
+  const how = await ask({ title: 'Edit this message?', text: `Everything after it leaves this chat.${chat.background?.length ? ' Background commands stop too.' : ''}`, choices: [
+    { value: 'files', label: 'Also put files back', hint: 'Undoes what Claude edited since then. Changes made by commands stay.' },
+    { value: 'chat', label: 'Keep files as they are', hint: 'Only the conversation goes back.' },
+  ] });
+  if (!how) return;
+  const id = chat.id, { text, files } = await post(`/api/chats/${id}/rewind`, { seq: e.seq, files: how === 'files' });
+  await openChat(id);
+  attached = files;
+  renderAttached();
+  write(text);
+}
+// Puts text in the message box, after anything already there.
+function write(text) {
+  openTab('chat');
+  if (!matchMedia('(min-width: 1000px)').matches) panel.close();
+  $('text').value = [$('text').value.trim(), text].filter(Boolean).join('\n\n');
+  $('text').dispatchEvent(new Event('input'));
+  $('text').focus();
 }
 
 async function resolve(node, id, body) {
@@ -384,7 +681,7 @@ function drawPermission(node, e) {
   node.append(el('h3', { textContent: names[e.tool] ?? `Claude wants to use ${e.tool}` }), plan ? markdown(plan) : el('pre', { textContent: details(e.input) }));
   if (me.role !== 'user') return;
   node.append(el('div', { className: 'row' },
-    el('button', { className: 'primary', textContent: 'Allow', onclick: () => resolve(node, e.id, { decision: 'allow' }) }),
+    el('button', { className: 'primary', textContent: e.tool === 'ExitPlanMode' ? 'Start building' : 'Allow', onclick: () => resolve(node, e.id, { decision: 'allow' }) }),
     e.canAlways && el('button', { textContent: 'Always allow', onclick: () => resolve(node, e.id, { decision: 'always' }) }),
     el('button', { textContent: 'Don\'t allow', onclick: async () => {
       const message = await ask({ title: 'Don\'t allow', text: 'You can tell Claude what to do instead.', value: '', ok: 'Don\'t allow' });
@@ -429,19 +726,28 @@ function drawResolved(node, request, e) {
 }
 
 on('new-chat', 'click', async () => {
-  const kind = await ask({ title: 'New chat', choices: [
-    { value: 'local', label: 'Claude on this PC', hint: 'Runs here. Can use the shell and your files.' },
-    { value: 'bridge', label: 'A Claude somewhere else', hint: 'For a terminal or app Claude that you connect to MyAI.' },
-  ] });
-  if (!kind) return;
-  const title = kind === 'bridge' ? await ask({ title: 'Name this chat', text: 'The other Claude joins by this name.', value: 'My Claude' }) : undefined;
-  if (title === null) return;
-  const made = await post('/api/chats', { kind, ...(title && { title }) });
+  opening += 1; // Forget a chat that is still loading.
+  chat = null;
+  attached = [];
+  localStorage.removeItem('chat');
+  panel.reset();
   openTab('chat');
-  await loadChats();
-  await openChat(made.id);
+  $('text').value = '';
+  grow();
+  renderAttached();
+  await loadProjects();
+  renderChat();
+  renderList();
+  $('log').scrollTop = 0;
   $('text').focus();
 });
+async function connectClaude() {
+  const title = await ask({ title: 'Connect another Claude', text: 'For a Claude in a terminal or app elsewhere. It joins by this name.', value: 'My Claude' });
+  if (!title) return;
+  const made = await post('/api/chats', { kind: 'bridge', title });
+  await loadChats();
+  await openChat(made.id);
+}
 on('chat-title', 'click', async () => {
   const title = await ask({ title: 'Rename chat', value: chat.title, ok: 'Rename' });
   if (title) await api(`/api/chats/${chat.id}`, { method: 'PATCH', body: { title } });
@@ -453,16 +759,36 @@ on('chat-delete', 'click', async () => {
   }
 });
 const patch = (body) => api(`/api/chats/${chat.id}`, { method: 'PATCH', body });
+// Before a chat exists, choices are kept for when it starts.
+async function set(body) {
+  // Full access is never carried over to the next chat.
+  if (!chat || body.mode !== 'bypassPermissions') remember(body);
+  if (chat) await patch(body).finally(renderBar); else renderBar();
+}
 on('mode', 'change', async () => {
   if ($('mode').value === 'bypassPermissions' && !await ask({ title: 'Give Claude full access?', text: 'In this chat, Claude will run any command and change any file without asking you first.', ok: 'Give full access', danger: true })) return renderBar();
-  await patch({ mode: $('mode').value }).finally(renderBar);
-  if (chat.running) toast('This applies from your next message.');
+  await set({ mode: $('mode').value });
 });
 on('chat-pin', 'click', () => patch({ pinned: !chat.pinned }));
-on('model', 'change', () => patch({ model: $('model').value }));
+on('model', 'change', () => set({ model: $('model').value }));
+on('effort', 'change', () => set({ effort: $('effort').value }));
+on('chat-tasks', 'click', async () => {
+  const id = chat.id, task = await ask({ title: 'Running in the background', text: 'Choose one to stop it.', choices: chat.background.map((t) => ({ value: t.id, label: t.text || 'Command', hint: 'Stop' })) });
+  if (task) await post(`/api/chats/${id}/stop-task`, { task });
+});
+on('chat-context', 'click', async () => {
+  const id = chat.id, { limits } = await api('/api/claude');
+  const plan = (limits ?? []).map((l) => `${l.name}: ${l.percent}% used${l.resets ? `, resets ${new Date(l.resets).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}.`).join(' ');
+  const go = await ask({ title: `This chat is ${chat.context}% full`, text: `Claude summarizes old messages by itself when it fills up.${plan ? ` Your Claude plan: ${plan}` : ''}`, choices: [{ value: 'compact', label: 'Summarize now', hint: 'Frees up room. Fine details from earlier may be lost.' }] });
+  if (go) await post(`/api/chats/${id}/send`, { text: '/compact' });
+});
 on('folder', 'click', async () => {
-  const cwd = await ask({ title: 'Folder Claude works in', text: 'Changing it starts Claude fresh in this chat. It won\'t remember earlier messages.', value: chat.cwd, ok: 'Change' });
-  if (cwd && cwd !== chat.cwd) await patch({ cwd });
+  const path = await pickFolder(cwd());
+  if (!path || path === cwd()) return;
+  if (!chat) return choose(path);
+  if (chat.events.length && !await ask({ title: 'Change the project?', text: 'Claude starts fresh in the new folder and won\'t remember earlier messages in this chat.', ok: 'Change' })) return;
+  await patch({ cwd: path });
+  panel.reset();
 });
 on('stop', 'click', () => post(`/api/chats/${chat.id}/stop`));
 
@@ -471,6 +797,49 @@ function grow() {
   $('text').style.height = `${$('text').scrollHeight + 2}px`;
 }
 $('text').addEventListener('input', () => { grow(); if (chat) localStorage.setItem(`draft:${chat.id}`, $('text').value); });
+
+// ---------- @files and /commands ----------
+
+let hints = [], picked = 0, hinting = 0;
+function drawHints() {
+  $('suggest').hidden = !hints.length;
+  $('suggest').replaceChildren(...hints.map((h, i) => {
+    const b = el('button', { type: 'button', role: 'option', onclick: () => useHint(i) }, el('span', { textContent: h.show }), h.text && el('small', { textContent: h.text }));
+    b.setAttribute('aria-selected', i === picked);
+    return b;
+  }));
+  $('suggest').children[picked]?.scrollIntoView({ block: 'nearest' });
+}
+async function suggest() {
+  const mine = hinting += 1, before = $('text').value.slice(0, $('text').selectionStart);
+  let next = [];
+  const file = /(?:^|\s)@(\S*)$/.exec(before), command = /^\/([\w:-]*)$/.exec(before);
+  if (me.role === 'user' && chat?.kind !== 'bridge') {
+    if (command) next = offers.commands.filter((c) => c.name.toLowerCase().includes(command[1].toLowerCase())).sort((a, b) => b.name.startsWith(command[1]) - a.name.startsWith(command[1])).slice(0, 30).map((c) => ({ show: `/${c.name}`, text: c.text, from: 0, put: `/${c.name} ` }));
+    else if (file) next = (await api(`/api/find?cwd=${q(cwd())}&q=${q(file[1])}`).catch(() => [])).map((f) => ({ show: f, from: before.length - file[1].length - 1, put: `@${/\s/.test(f) ? `"${f}"` : f} ` }));
+  }
+  if (mine !== hinting) return;
+  hints = next; picked = 0;
+  drawHints();
+}
+function useHint(i) {
+  const { from, put } = hints[i], t = $('text');
+  t.setRangeText(put, from, t.selectionStart, 'end');
+  hints = [];
+  drawHints();
+  t.dispatchEvent(new Event('input'));
+  t.focus();
+}
+$('text').addEventListener('input', suggest);
+$('text').addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== $('text')) { hints = []; drawHints(); } }, 150));
+$('text').addEventListener('keydown', (e) => {
+  if (!hints.length || e.isComposing) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') picked = (picked + (e.key === 'ArrowDown' ? 1 : hints.length - 1)) % hints.length;
+  else if (e.key === 'Escape') hints = [];
+  else if (e.key === 'Tab' || e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); return useHint(picked); } else return;
+  e.preventDefault();
+  drawHints();
+});
 $('text').addEventListener('keydown', (e) => {
   // On phones, Enter makes a new line, as people expect there.
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer: fine)').matches) { e.preventDefault(); $('composer').requestSubmit(); }
@@ -483,9 +852,12 @@ on('composer', 'submit', async (e) => {
   try {
     const files = attached;
     if (!chat) {
-      const made = await post('/api/chats', { kind: 'local' });
+      const made = await post('/api/chats', { kind: 'local', ...setup });
+      // Full access was for this one chat.
+      if (setup.mode === 'bypassPermissions') remember({ mode: 'auto' });
       await loadChats();
       await openChat(made.id);
+      $('text').value = text;
     }
     const id = chat.id;
     if (me.role === 'agent') await post(`/api/bridge/${id}/say`, { text });
@@ -496,7 +868,7 @@ on('composer', 'submit', async (e) => {
 });
 
 function renderAttached() {
-  $('attached').replaceChildren(...attached.map((f) => el('span', { className: 'file-chip' }, short(f), ' ',
+  $('attached').replaceChildren(...attached.map((f) => el('span', { className: 'file-chip' }, PICTURE.test(f) && thumb(f), short(f), ' ',
     el('button', { type: 'button', className: 'icon', textContent: '✕', ariaLabel: `Remove ${f}`, onclick: () => { attached = attached.filter((x) => x !== f); renderAttached(); } }))));
 }
 async function upload(list, dir) {
@@ -564,6 +936,7 @@ async function openFile(path) {
   $('preview').hidden = file.kind === 'text';
   $('preview').classList.toggle('page', file.kind === 'pdf');
   if (file.kind !== 'text') $('preview').replaceChildren(file.kind === 'image' ? el('img', { src: fileUrl('download?inline&', path), alt: path })
+    : file.kind === 'video' || file.kind === 'audio' ? el(file.kind, { src: fileUrl('download?inline&', path), controls: true })
     : file.kind === 'pdf' ? el('iframe', { src: fileUrl('preview?', path), title: path })
     : el('p', { className: 'note', textContent: `This file can't be edited here (${bytes(file.size)}). It isn't plain text, or it's over 2 MB. You can download it.` }));
   if (file.kind === 'text') {
@@ -632,6 +1005,16 @@ on('file-mkdir', 'click', async () => {
   const name = await ask({ title: 'New folder', value: 'New folder', ok: 'Create' });
   if (name) { await post('/api/files/mkdir', { path: `${folder.path}/${name}` }); await openFolder(folder.path); }
 });
+
+// Opens a file from the chat in the Files tab, to change it.
+async function editFile(path) {
+  if (editing?.dirty) { openTab('files'); return toast('Save or close the file you have open first.'); }
+  openTab('files');
+  await openFolder(path.slice(0, path.lastIndexOf('/')) || '/');
+  await openFile(path);
+}
+panel = createPanel({ $, el, api, post, q, ask, toast, short, bytes, fileUrl, markdown, cwd, write, editFile, look,
+  lastSite: () => { const e = chat?.events.findLast((x) => x.t === 'site'); return e && (e.port ? { port: e.port } : { path: e.path }); } });
 
 // ---------- terminal ----------
 

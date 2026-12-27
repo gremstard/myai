@@ -17,12 +17,14 @@ if (secure && !existsSync(join(certs, 'server.crt'))) {
   process.exit(1);
 }
 
-const app = createApp({ dataDir, query, secure, workspace: process.env.MYAI_WORKSPACE });
+const tls = secure ? { key: readFileSync(join(certs, 'server.key')), cert: readFileSync(join(certs, 'server.crt')) } : undefined;
+// Websites shown from this PC each get one of these. The installer opens them in the firewall.
+const first = Number(process.env.MYAI_SITE_PORT || 8401);
+const app = createApp({ dataDir, query, secure, tls, workspace: process.env.MYAI_WORKSPACE, sitePorts: Array.from({ length: 8 }, (_, i) => first + i), ownPorts: [port, httpPort] });
 if (!app.auth.hasPassword('user')) console.warn('No password is set. Run: myai set-password user');
 
 const servers = [];
 if (secure) {
-  const tls = { key: readFileSync(join(certs, 'server.key')), cert: readFileSync(join(certs, 'server.crt')) };
   servers.push(https.createServer(tls, app.handler).on('upgrade', app.upgrade).listen(port));
   // Plain HTTP only redirects, and hands out the public certificate.
   servers.push(http.createServer((req, res) => {

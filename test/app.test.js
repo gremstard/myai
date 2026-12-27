@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import { join } from 'node:path';
@@ -15,10 +15,13 @@ const USER = `user-${Math.random()}-pw`, AGENT = `agent-${Math.random()}-pw`;
 let app, server, base, user, agent, turns = [];
 
 // Stands in for the Agent SDK. The prompt decides what "Claude" does.
+// Like the real one, it stays open between messages.
 async function* fakeQuery({ prompt, options }) {
-  const { value } = await prompt.next();
+  for await (const value of prompt) yield* fakeTurn(value, options);
+}
+async function* fakeTurn(value, options) {
   const text = value.message.content;
-  turns.push({ text, options });
+  turns.push({ text, options, uuid: value.uuid });
   yield { type: 'system', subtype: 'init', session_id: 'session-1' };
   if (text === 'fail') throw new Error('Not logged in');
   if (text === 'signed out') {
@@ -37,7 +40,7 @@ async function* fakeQuery({ prompt, options }) {
     yield { type: 'assistant', message: { content: [{ type: 'text', text: JSON.stringify(answer) }] } };
   }
   yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'par' } } };
-  yield { type: 'assistant', message: { content: [{ type: 'text', text: `echo ${text}` }, { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/x' } }] } };
+  yield { type: 'assistant', uuid: `said-${text}`, message: { content: [{ type: 'text', text: `echo ${text}` }, { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/x' } }] } };
   yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'data' }] } };
   yield { type: 'result', subtype: 'success', is_error: false };
 }
@@ -75,7 +78,7 @@ before(async () => {
 after(() => { app.close(); server.closeAllConnections(); server.close(); rmSync(root, { recursive: true, force: true }); });
 
 test('nothing works without signing in', async () => {
-  for (const path of ['/api/me', '/api/chats', '/api/files', '/api/events', '/api/system', '/api/terminals']) {
+  for (const path of ['/api/me', '/api/chats', '/api/files', '/api/events', '/api/system', '/api/terminals', '/api/projects', '/api/sites', '/api/changes']) {
     assert.equal((await call(null, 'GET', path)).status, 401, path);
   }
   const forged = `myai=user.${Date.now() + 1e9}.${'a'.repeat(43)}`;
@@ -87,7 +90,7 @@ test('nothing works without signing in', async () => {
 test('the Claude sign-in only reaches connected chats', async () => {
   const local = await newChat();
   for (const [method, path, body] of [
-    ['GET', '/api/files'], ['GET', '/api/system'], ['GET', '/api/terminals'], ['POST', '/api/terminals', {}], ['POST', '/api/chats', {}],
+    ['GET', '/api/files'], ['GET', '/api/system'], ['GET', '/api/terminals'], ['GET', '/api/projects'], ['GET', '/api/changes'], ['POST', '/api/sites', { port: 3000 }], ['POST', `/api/chats/${local}/rewind`, { seq: 1 }], ['POST', '/api/terminals', {}], ['POST', '/api/chats', {}],
     ['POST', '/api/files/write', { path: '~/x', text: '' }], ['POST', `/api/chats/${local}/send`, { text: 'hi' }], ['PATCH', `/api/chats/${local}`, { mode: 'bypassPermissions' }],
   ]) assert.equal((await call(agent, method, path, body)).status, 403, path);
   assert.equal((await call(agent, 'GET', `/api/chats/${local}`)).status, 404);
@@ -124,8 +127,8 @@ test('a chat turn is saved and the session continues', async () => {
   assert.equal(chat.title, 'hello');
   await say(id, 'again');
   await until(async () => turns.at(-1).text === 'again' && !(await events(id)).running);
-  assert.equal(turns.at(-1).options.resume, 'session-1');
-  assert.equal(turns.at(-1).options.permissionMode, 'default');
+  assert.equal(turns.at(-1).options, turns.at(-2).options, 'the session stays open');
+  assert.equal(turns.at(-1).options.permissionMode, 'auto');
 });
 
 test('permission requests and questions wait for an answer', async () => {
@@ -227,6 +230,114 @@ test('MCP: a Claude can hold a conversation', async () => {
   assert.equal((await waiting).content[0].text, 'do the thing');
   assert.match((await rpc('tools/call', { name: 'wait_for_message', arguments: { timeout_seconds: 0 } })).content[0].text, /No message yet/);
   proc.stdin.end();
+});
+
+test('going back to an earlier message', async () => {
+  const id = await newChat();
+  for (const text of ['first', 'second', 'third']) {
+    await say(id, text);
+    await until(async () => { const c = await events(id); return !c.running && c.events.some((e) => e.text === `echo ${text}`); });
+  }
+  const before = await events(id), second = before.events.find((e) => e.text === 'second');
+  const back = await call(user, 'POST', `/api/chats/${id}/rewind`, { seq: second.seq });
+  assert.equal(back.body.text, 'second');
+  assert.ok(!(await events(id)).events.some((e) => e.text === 'second' || e.text === 'third'));
+  await say(id, 'instead');
+  const chat = await until(async () => { const c = await events(id); return !c.running && c.events.some((e) => e.text === 'echo instead') && c; });
+  assert.equal(turns.at(-1).options.resume, 'session-1');
+  assert.equal(turns.at(-1).options.resumeSessionAt, 'said-first');
+  assert.ok(chat.events.at(-1).seq > before.events.at(-1).seq, 'numbers are not reused');
+  // The very first message starts over completely.
+  await call(user, 'POST', `/api/chats/${id}/rewind`, { seq: chat.events[0].seq });
+  await say(id, 'fresh');
+  await until(() => turns.at(-1).text === 'fresh');
+  assert.equal(turns.at(-1).options.resume, undefined);
+});
+
+test('projects: from scratch, changes, comments, commit, undo', async () => {
+  const { path } = (await call(user, 'POST', '/api/projects', { name: 'shop' })).body;
+  assert.equal((await call(user, 'POST', '/api/projects', { name: 'shop' })).status, 409);
+  for (const name of ['../x', '.git', '-rf', '']) assert.equal((await call(user, 'POST', '/api/projects', { name })).status, 400, name);
+  for (const url of ['ext::sh -c id', '--upload-pack=id', 'file:///etc', '/etc']) assert.equal((await call(user, 'POST', '/api/projects', { url })).status, 400, url);
+  assert.ok((await call(user, 'GET', '/api/projects')).body.some((p) => p.path === path && p.git));
+  const cwd = encodeURIComponent(path), changes = async () => (await call(user, 'GET', `/api/changes?cwd=${cwd}`)).body;
+  writeFileSync(join(path, 'a b.txt'), 'one\ntwo\n');
+  assert.deepEqual((await changes()).files.map((f) => [f.path, f.state]), [['a b.txt', 'new']]);
+  assert.equal((await call(user, 'POST', '/api/changes/commit', { cwd: path, message: 'start' })).status, 200);
+  assert.deepEqual((await changes()).files, []);
+  writeFileSync(join(path, 'a b.txt'), 'one\n2\n');
+  writeFileSync(join(path, 'new.js'), 'x\n');
+  const now = await changes();
+  assert.match(now.files[0].diff, /-two\n\+2/);
+  assert.equal((await call(user, 'POST', '/api/changes/undo', { cwd: path, path: '../../x' })).status, 404);
+  for (const f of now.files) assert.equal((await call(user, 'POST', '/api/changes/undo', { cwd: path, path: f.path })).status, 200);
+  assert.equal(readFileSync(join(path, 'a b.txt'), 'utf8'), 'one\ntwo\n');
+  assert.ok(existsSync(join(home, '.local/share/Trash/files/new.js')), 'new files go to the trash');
+  assert.deepEqual((await call(user, 'GET', `/api/find?cwd=${cwd}&q=a%20b`)).body, ['a b.txt']);
+  assert.equal((await call(user, 'GET', `/api/changes?cwd=${encodeURIComponent(home)}`)).body.repo, false);
+  const seen = (await call(user, 'POST', '/api/files/check', { cwd: path, names: ['a b.txt', 'nope.txt', path, '\0'] })).body;
+  assert.deepEqual(Object.keys(seen).sort(), ['a b.txt', path].sort());
+});
+
+test('pictures and video open in the browser, sealed', async () => {
+  writeFileSync(join(home, 'x.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  writeFileSync(join(home, 'v.mp4'), '0123456789');
+  const svg = await fetch(`${base}/api/files/download?inline&path=~/x.svg`, { headers: { Cookie: user } });
+  assert.equal(svg.headers.get('content-type'), 'image/svg+xml');
+  assert.match(svg.headers.get('content-security-policy'), /^sandbox;/);
+  const part = await fetch(`${base}/api/files/download?inline&path=~/v.mp4`, { headers: { Cookie: user, Range: 'bytes=2-4' } });
+  assert.deepEqual([part.status, await part.text(), part.headers.get('content-range')], [206, '234', 'bytes 2-4/10']);
+});
+
+test('sites are shown on their own port, without the sign-in', async () => {
+  const seen = [];
+  const dev = http.createServer((req, res) => {
+    seen.push(req.headers);
+    if (req.url === '/go') return res.writeHead(302, { Location: `http://localhost:${dev.address().port}/there` }).end();
+    res.writeHead(200, { 'X-Frame-Options': 'DENY', 'Set-Cookie': ['myai=stolen; Path=/', 'theme=dark'] }).end('dev site');
+  });
+  dev.on('upgrade', (req, socket) => { seen.push(req.headers); socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n'); socket.pipe(socket); });
+  await new Promise((r) => { dev.listen(0, '127.0.0.1', r); });
+  const { port } = dev.address();
+  const { gate } = (await call(user, 'POST', '/api/sites', { port })).body, at = `http://127.0.0.1:${gate}`;
+  assert.equal((await fetch(at)).status, 401);
+  assert.equal((await fetch(at, { headers: { Cookie: agent } })).status, 401);
+  assert.equal((await fetch(at, { headers: { Cookie: user, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const page = await fetch(at, { headers: { Cookie: `${user}; theme=light`, Origin: at } });
+  assert.equal(await page.text(), 'dev site');
+  assert.equal(page.headers.get('x-frame-options'), null);
+  assert.deepEqual(page.headers.getSetCookie(), ['theme=dark']);
+  assert.deepEqual([seen[1].cookie, seen[1].host, seen[1].origin], ['theme=light', `localhost:${port}`, `http://localhost:${port}`]);
+  assert.equal((await fetch(`${at}/go`, { headers: { Cookie: user }, redirect: 'manual' })).headers.get('location'), '/there');
+
+  // Live reload uses a WebSocket.
+  const dial = (headers) => new Promise((resolve) => {
+    const req = http.request(at, { headers: { Connection: 'Upgrade', Upgrade: 'test', ...headers } });
+    req.on('upgrade', (res, socket) => { socket.on('data', (d) => { resolve(String(d)); socket.destroy(); }); socket.write('ping'); });
+    req.on('response', (res) => resolve(res.statusCode));
+    req.end();
+  });
+  assert.equal(await dial({ Cookie: user, Origin: at }), 'ping');
+  assert.equal(await dial({ Cookie: user, Origin: 'https://evil.example' }), 403);
+  assert.equal(await dial({ Origin: at }), 403);
+  // A site can't be used to reach MyAI itself, or its own port again.
+  assert.equal((await call(user, 'POST', '/api/sites', { port: gate })).status, 400);
+  assert.equal((await call(user, 'POST', '/api/sites', { port: 80 })).status, 400);
+  assert.equal((await call(user, 'GET', '/api/chats', undefined, { 'Sec-Fetch-Site': 'same-site' })).status, 403);
+  dev.closeAllConnections(); dev.close();
+  assert.equal((await fetch(at, { headers: { Cookie: user } })).status, 502);
+
+  // A folder of plain files.
+  const web = join(home, 'myai-workspace/web');
+  mkdirSync(join(web, 'css'), { recursive: true });
+  for (const [name, text] of [['index.html', '<h1>hi</h1>'], ['css/a.css', 'a{}'], ['.env', 'secret']]) writeFileSync(join(web, name), text);
+  writeFileSync(join(home, 'outside.txt'), 'secret');
+  symlinkSync(join(home, 'outside.txt'), join(web, 'link.txt'));
+  const still = (await call(user, 'POST', '/api/sites', { path: join(web, 'index.html') })).body;
+  const get = async (path) => { const r = await fetch(`http://127.0.0.1:${still.gate}${path}`, { headers: { Cookie: user } }); return [r.status, await r.text()]; };
+  assert.deepEqual(await get(still.path), [200, '<h1>hi</h1>']);
+  assert.deepEqual(await get('/css/a.css'), [200, 'a{}']);
+  for (const bad of ['/.env', '/link.txt', '/%2e%2e%2foutside.txt', '/..%2foutside.txt']) assert.equal((await get(bad))[0], 404, bad);
 });
 
 test('chats survive a restart', () => {

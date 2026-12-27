@@ -60,12 +60,28 @@ export class Store {
 
   append(chat, event) {
     const log = this.events(chat.id);
-    const full = { seq: (log.at(-1)?.seq ?? 0) + 1, at: Date.now(), ...event };
+    const full = { seq: Math.max(log.at(-1)?.seq ?? 0, chat.seq ?? 0) + 1, at: Date.now(), ...event };
     appendFileSync(join(this.dir, `${chat.id}.jsonl`), `${JSON.stringify(full)}\n`, { mode: 0o600 });
     log.push(full);
     chat.updated = full.at;
     this.save(chat);
     return full;
+  }
+
+  // Writes the whole log again, after an old event changed.
+  rewrite(chat) {
+    const file = join(this.dir, `${chat.id}.jsonl`);
+    writeFileSync(`${file}.tmp`, this.events(chat.id).map((e) => `${JSON.stringify(e)}\n`).join(''), { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
+    this.save(chat);
+  }
+
+  // Drops event `seq` and everything after it. Numbers are never used twice.
+  truncate(chat, seq) {
+    const log = this.events(chat.id);
+    chat.seq = log.at(-1)?.seq ?? 0;
+    this.logs.set(chat.id, log.filter((e) => e.seq < seq));
+    this.rewrite(chat);
   }
 
   remove(id) {

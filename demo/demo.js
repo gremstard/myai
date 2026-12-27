@@ -21,11 +21,15 @@ const fs = new Map([
   [`${HOME}/.claude/CLAUDE.md`, '# Instructions for Claude\n\nKeep answers short. Ask before deleting anything.\n'],
   [`${HOME}/Documents/budget.csv`, 'month,rent,food\nOct,900,310\nNov,900,284\nDec,900,342\n'],
   [`${HOME}/Pictures/beach.png`, null],
-  [`${WORK}/reading-list.html`, PAGE],
+  [`${WORK}/reading-list/index.html`, PAGE],
+  [`${WORK}/reading-list/README.md`, '# Reading list\n\nOne page. Open `index.html`.\n'],
+  [`${WORK}/reading-list/cover.png`, null],
   [`${WORK}/backup.sh`, '#!/bin/bash\nset -euo pipefail\nrsync -a --delete ~/Documents/ /mnt/backup/Documents/\necho "Backup done: $(date)"\n'],
   [`${WORK}/notes.txt`, 'Things to ask Claude:\n- sort the photos by year\n- check why backups were slow\n'],
 ]);
-const dirs = new Set(['/', '/home', HOME, WORK, `${HOME}/.claude`, `${HOME}/Documents`, `${HOME}/Downloads`, `${HOME}/Pictures`, `${WORK}/uploads`]);
+const dirs = new Set(['/', '/home', HOME, WORK, `${HOME}/.claude`, `${HOME}/Documents`, `${HOME}/Downloads`, `${HOME}/Pictures`, `${WORK}/uploads`, `${WORK}/reading-list`, `${WORK}/weather`]);
+const LIST = `${WORK}/reading-list`;
+const kind = (p) => (dirs.has(p) ? 'folder' : fs.get(p) === null ? 'image' : p.endsWith('.html') ? 'html' : 'file');
 const parent = (p) => p.slice(0, p.lastIndexOf('/')) || '/';
 const abs = (p) => (!p ? HOME : p.replace(/^~/, HOME).replace(/(.)\/+$/, '$1'));
 const children = (d) => [...dirs, ...fs.keys()].filter((p) => p !== '/' && parent(p) === d);
@@ -35,14 +39,17 @@ const missing = () => { throw Object.assign(new Error('That file or folder doesn
 let seq = 0;
 const ev = (t, rest, ago = 0) => ({ seq: seq += 1, at: now - ago * MIN, t, ...rest });
 const chats = [
-  { id: 'c1', title: 'Make me a reading list page', kind: 'local', pinned: true, updated: now - 12 * MIN, events: [
-    ev('user', { text: 'Make me a small web page for my reading list, where I can tick off books.' }, 15),
+  { id: 'c1', title: 'Make me a reading list page', kind: 'local', pinned: true, cwd: LIST, context: 9, updated: now - 12 * MIN, events: [
+    ev('user', { uuid: 'u1', text: 'Make me a small web page for my reading list, where I can tick off books.' }, 15),
     ev('thinking', { text: 'A single HTML file is enough. Clicking a book should cross it out. No libraries needed.' }, 15),
     ev('ask', { id: 'a1', questions: [{ question: 'Which style do you like?', options: [{ label: 'Warm and papery' }, { label: 'Plain white' }] }] }, 14),
     ev('resolve', { id: 'a1', decision: 'answered', answers: { 'Which style do you like?': 'Warm and papery' } }, 14),
-    ev('tool', { id: 't1', name: 'Write', input: { file_path: `${WORK}/reading-list.html`, content: PAGE } }, 13),
+    ev('tool', { id: 't1', name: 'Write', input: { file_path: `${LIST}/index.html`, content: PAGE } }, 13),
     ev('result', { id: 't1', text: 'File created successfully.' }, 13),
-    ev('text', { text: `It's ready. Open the **Files** tab, choose \`reading-list.html\` and press **Preview**.\n\nTo add a book, copy one of these lines:\n\n\`\`\`html\n<li>Name of the book\n\`\`\`\n\nOr just tell me the title.` }, 12),
+    ev('tool', { id: 't3', name: 'Edit', input: { file_path: `${LIST}/index.html`, old_string: '<h1>Books</h1>\n<p>My books</p>', new_string: '<h1>Reading list</h1>\n<p>Click a book when you finish it.</p>' } }, 13),
+    ev('result', { id: 't3', text: 'ok' }, 13),
+    ev('site', { path: `${LIST}/index.html` }, 13),
+    ev('text', { text: `It's ready. The page is \`index.html\`, and I made \`cover.png\` for the top. Click either one to open it.\n\nTo add a book, copy one of these lines:\n\n\`\`\`html\n<li>Name of the book\n\`\`\`\n\nOr just tell me the title.` }, 12),
   ] },
   { id: 'c2', title: 'Terminal Claude', kind: 'bridge', online: true, updated: now - 40 * MIN, events: [
     ev('text', { text: 'Connected from the laptop\'s terminal. What should I do?' }, 45),
@@ -55,7 +62,7 @@ const chats = [
     ev('result', { id: 't2', text: 'sent 48,113,204,511 bytes  received 9,204 bytes\nBackup done' }, 1503),
     ev('text', { text: 'It copied **48 GB** instead of the usual 1 to 2 GB, because a video folder was moved. Tonight should be back to normal.\n\n| Night | Copied | Time |\n|---|---|---|\n| Tuesday | 1.4 GB | 4 min |\n| Wednesday | 48 GB | 2 h 6 min |' }, 1500),
   ] },
-].map((c) => ({ mode: 'default', model: '', cwd: WORK, pinned: false, running: false, partial: '', ...c }));
+].map((c) => ({ mode: 'auto', model: '', effort: '', context: 14, background: [], cwd: WORK, pinned: false, running: false, partial: '', ...c }));
 const view = ({ events, ...c }) => c;
 const chatOf = (id) => chats.find((c) => c.id === id) ?? missing();
 function log(chat, t, rest) {
@@ -78,6 +85,10 @@ async function speak(chat, text) {
   chat.partial = '';
   log(chat, 'text', { text });
 }
+let changed = [
+  { path: 'README.md', state: 'changed', diff: '@@ -1,3 +1,3 @@\n # Reading list\n \n-Open the page.\n+One page. Open `index.html`.' },
+  { path: 'index.html', state: 'new', untracked: true, diff: `@@ -0,0 +1,4 @@\n+<h1>Reading list</h1>\n+<p>Click a book when you finish it.</p>\n+<ul>\n+<li>Piranesi` },
+];
 let turn = 0;
 async function pretend(chat, text) {
   if (chat.kind === 'bridge') { await wait(1200); log(chat, 'text', { text: 'Got it. (This is the demo, so no Claude is really connected.)' }); return; }
@@ -85,13 +96,13 @@ async function pretend(chat, text) {
   emit({ type: 'state', chat: chat.id, running: true });
   const steps = [async () => {
     await speak(chat, 'I\'ll check how full the disk is first.');
-    const command = 'df -h /home';
-    log(chat, 'tool', { id: 'd1', name: 'Bash', input: { command } });
-    const a = chat.mode === 'bypassPermissions' ? { decision: 'allow' } : await request(chat, 'perm', { tool: 'Bash', input: { command }, canAlways: true });
+    const command = 'df -h /home', id = uid();
+    log(chat, 'tool', { id, name: 'Bash', input: { command } });
+    const a = chat.mode !== 'default' ? { decision: 'allow' } : await request(chat, 'perm', { tool: 'Bash', input: { command }, canAlways: true });
     if (chat.stopped) return;
     if (a.decision === 'deny') return speak(chat, 'Okay, I won\'t run that.');
-    log(chat, 'result', { id: 'd1', text: 'Filesystem      Size  Used Avail Use% Mounted on\n/dev/nvme0n1p2  931G  214G  670G  25% /' });
-    await speak(chat, 'You have **670 GB** free, so there\'s plenty of room.\n\nThis is a scripted reply. On your PC, the real Claude answers here. Send another message to see it ask you a question.');
+    log(chat, 'result', { id, text: 'Filesystem      Size  Used Avail Use% Mounted on\n/dev/nvme0n1p2  931G  214G  670G  25% /' });
+    await speak(chat, 'You have **670 GB** free, so there\'s plenty of room. Your biggest photo is `~/Pictures/beach.png`.\n\nThis is a scripted reply. On your PC, the real Claude answers here. Send another message to see it ask you a question. Choose “Ask before acting” below to see it ask for permission.');
   }, async () => {
     const a = await request(chat, 'ask', { questions: [{ question: 'How should I sort your photos?', options: [{ label: 'By year', description: 'One folder per year' }, { label: 'By place', description: 'Uses the location saved in each photo' }] }, { question: 'What about duplicates?', multiSelect: true, options: [{ label: 'Move them to a folder' }, { label: 'List them for me' }] }] });
     if (chat.stopped) return;
@@ -152,20 +163,33 @@ async function answer(method, path, search, body, raw) {
   if (p[0] === 'logout') { try { sessionStorage.setItem('out', '1'); } catch { /* fine */ } return {}; }
   if (!signedIn) throw Object.assign(new Error('Please sign in.'), { status: 401 });
   if (p[0] === 'me') return { role: 'user', home: HOME, workspace: WORK, host: 'myai' };
+  if (p[0] === 'claude') return { models: [], commands: [{ name: 'compact', text: 'Summarize the chat to free up room' }, { name: 'init', text: 'Write a CLAUDE.md for this project' }, { name: 'code-review', text: 'Look for bugs in the current changes' }, { name: 'usage', text: 'Show plan usage' }], limits: [{ name: '5 hours', percent: 12 }, { name: 'This week', percent: 31 }] };
+  if (p[0] === 'projects') {
+    if (method === 'POST') { const path = `${WORK}/${body.name || body.url.split('/').at(-1).replace('.git', '')}`; dirs.add(path); return { path }; }
+    return children(WORK).filter((d) => dirs.has(d) && !d.endsWith('/uploads')).map((path) => ({ path, name: path.split('/').at(-1), git: true }));
+  }
+  if (p[0] === 'find') { const at = search.get('cwd'), w = search.get('q').toLowerCase(); return [...fs.keys()].filter((f) => f.startsWith(`${at}/`) && f.slice(at.length).toLowerCase().includes(w)).map((f) => f.slice(at.length + 1)); }
+  if (p[0] === 'sites') return method === 'POST' ? { url: './reading-list.html' } : [{ port: 5173, name: 'node', cwd: LIST }];
+  if (p[0] === 'changes') {
+    if (p[1]) { if (p[1] === 'undo') changed = changed.filter((f) => f.path !== body.path); if (p[1] === 'commit') changed = []; return {}; }
+    return { repo: true, branch: 'main', files: search.get('cwd') === LIST ? changed : [] };
+  }
   if (p[0] === 'search') { const w = search.get('q').toLowerCase(); return chats.filter((c) => JSON.stringify([c.title, c.events.map((e) => e.text)]).toLowerCase().includes(w)).map((c) => c.id); }
   if (p[0] === 'chats') {
     if (!p[1]) {
       if (method === 'GET') return chats.map(view);
-      const c = { id: uid(), title: body.title || 'New chat', kind: body.kind, online: false, mode: 'default', model: '', cwd: WORK, pinned: false, running: false, partial: '', updated: Date.now(), events: [] };
+      const c = { id: uid(), title: body.title || 'New chat', kind: body.kind, online: false, mode: 'default', model: '', cwd: body.cwd || WORK, effort: '', context: null, background: [], pinned: false, running: false, partial: '', updated: Date.now(), events: [] };
+      if (body.mode) c.mode = body.mode;
       chats.push(c); emit({ type: 'chats' }); return view(c);
     }
     const c = chatOf(p[1]);
     if (p[2] === 'send') {
       if (c.title === 'New chat' && body.text) { c.title = body.text.slice(0, 60); emit({ type: 'chats' }); }
-      log(c, 'user', { text: body.text, files: body.files });
+      log(c, 'user', { text: body.text, files: body.files, uuid: uid() });
       if (!c.running) pretend(c, body.text);
       return {};
     }
+    if (p[2] === 'rewind') { const e = c.events.find((x) => x.seq === body.seq); c.events = c.events.filter((x) => x.seq < body.seq); return { text: e.text, files: e.files ?? [] }; }
     if (p[2] === 'resolve') { log(c, 'resolve', { id: body.id, decision: body.answers ? 'answered' : body.decision, answers: body.answers, message: body.message }); waiting.get(body.id)?.(body); return {}; }
     if (p[2] === 'stop') { c.stopped = true; for (const e of c.events) if (waiting.has(e.id) && !c.events.some((x) => x.t === 'resolve' && x.id === e.id)) { log(c, 'resolve', { id: e.id, decision: 'cancelled' }); waiting.get(e.id)({}); } log(c, 'stopped', {}); return {}; }
     if (method === 'PATCH') { Object.assign(c, body); emit({ type: 'chats' }); return view(c); }
@@ -180,6 +204,7 @@ async function answer(method, path, search, body, raw) {
       return { path: at, parent: at === '/' ? null : parent(at), home: HOME, entries: children(at).map((f) => ({ name: f.split('/').at(-1), dir: dirs.has(f), size: fs.get(f)?.length ?? 2_400_000, mtime: now - 90 * MIN })).sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name)) };
     }
     if (p[1] === 'read') { if (!fs.has(at)) missing(); const text = fs.get(at); return text === null ? { path: at, kind: 'image', size: 2_400_000 } : { path: at, kind: 'text', text, mtime: 1, size: text.length, html: at.endsWith('.html') }; }
+    if (p[1] === 'check') return Object.fromEntries(body.names.map((n) => [n, /^[~/]/.test(n) ? abs(n) : `${body.cwd}/${n}`]).filter(([, f]) => fs.has(f) || dirs.has(f)).map(([n, f]) => [n, { path: f, kind: kind(f) }]));
     if (p[1] === 'write') { fs.set(at, body.text); return { path: at, mtime: 1 }; }
     if (p[1] === 'mkdir') { dirs.add(at); return { path: at }; }
     if (p[1] === 'upload') { const to = `${abs(search.get('dir') || `${WORK}/uploads`)}/${search.get('name')}`; fs.set(to, raw.type.startsWith('image/') ? null : await raw.slice(0, 50_000).text()); return { path: to }; }

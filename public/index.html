@@ -38,33 +38,49 @@
     <p id="offline" role="status" hidden>Connection lost. Reconnecting…</p>
 
     <section id="tab-chat" hidden>
+     <div id="talk">
       <header class="bar">
         <button class="icon phone menu" aria-label="Open menu">☰</button>
         <button id="chat-title" title="Rename"></button>
         <span id="chat-status"></span>
         <span class="grow"></span>
+        <button id="chat-tasks" hidden></button>
+        <button id="chat-context" title="How full Claude's memory of this chat is" hidden></button>
+        <button id="panel-open" data-user aria-expanded="false">Preview</button>
         <button id="chat-pin" data-user>Pin</button>
         <button id="chat-delete" data-user>Delete</button>
       </header>
       <div id="log" tabindex="-1"></div>
+      <details id="todo" hidden><summary></summary><ul></ul></details>
       <form id="composer">
         <div id="attached"></div>
+        <div id="suggest" role="listbox" aria-label="Suggestions" hidden></div>
         <textarea id="text" rows="1" aria-label="Message"></textarea>
         <div class="row">
           <button type="button" id="attach" data-user>Attach</button>
           <input type="file" id="attach-input" multiple hidden>
           <span id="local-options">
             <select id="mode" aria-label="Permissions">
+              <option value="auto">Auto</option>
               <option value="default">Ask before acting</option>
               <option value="acceptEdits">Edit files freely</option>
-              <option value="plan">Plan only</option>
+              <option value="plan">Plan first</option>
               <option value="bypassPermissions">Full access, never ask</option>
             </select>
             <select id="model" aria-label="Model">
-              <option value="">Default model</option>
+              <option value="">Model</option>
               <option value="opus">Opus</option>
+              <option value="fable">Fable</option>
               <option value="sonnet">Sonnet</option>
               <option value="haiku">Haiku</option>
+            </select>
+            <select id="effort" aria-label="Effort">
+              <option value="">Effort</option>
+              <option value="low">Low effort</option>
+              <option value="medium">Medium effort</option>
+              <option value="high">High effort</option>
+              <option value="xhigh">Extra effort</option>
+              <option value="max">Max effort</option>
             </select>
             <button type="button" id="folder" title="Folder Claude works in"></button>
           </span>
@@ -73,6 +89,11 @@
           <button class="primary" id="send">Send</button>
         </div>
       </form>
+     </div>
+     <aside id="panel" aria-label="Preview" hidden>
+      <header class="bar"><div id="panel-tabs"><button data-view="site">Website</button><button data-view="changes">Changes</button><button data-view="files">Files</button></div><span class="grow"></span><button id="panel-close" class="icon" aria-label="Close preview">✕</button></header>
+      <div id="panel-body"></div>
+     </aside>
     </section>
 
     <section id="tab-files" hidden>
@@ -131,6 +152,8 @@
 </div>
 
 <dialog id="dialog"><form method="dialog"><h2></h2><p></p><input><div class="choices"></div><div class="row"><span class="grow"></span><button value="" formnovalidate>Cancel</button><button value="ok" class="primary">OK</button></div></form></dialog>
+<dialog id="lightbox"><img alt=""><div class="row"><button id="look-back">Previous</button><button id="look-next">Next</button><span class="grow"></span><a class="button" id="look-save" download>Download</a><button id="look-close" class="primary">Close</button></div></dialog>
+<dialog id="picker"><h2>Open a folder</h2><div class="row"><button type="button" id="pick-up">Up</button><span id="pick-path" class="grow path"></span></div><div id="pick-list" class="list"></div><div class="row"><span class="grow"></span><button type="button" id="pick-cancel">Cancel</button><button type="button" id="pick-ok" class="primary">Use this folder</button></div></dialog>
 <div id="toast" role="alert" hidden></div>
 <script type="module" src="/app.js"></script>
 </body>

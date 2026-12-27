@@ -7,8 +7,19 @@ import { pipeline } from 'node:stream/promises';
 import { HttpError } from './http.js';
 
 const MAX_EDIT = 2 * 1024 * 1024;
-// SVG is left out on purpose: it can carry scripts.
-const IMAGES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+const IMAGES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml' };
+const VIDEOS = { '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime' };
+const SOUNDS = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.flac': 'audio/flac' };
+const MEDIA = { ...IMAGES, ...VIDEOS, ...SOUNDS };
+const WEB = {
+  ...MEDIA, '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json', '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.csv': 'text/csv; charset=utf-8', '.xml': 'text/xml', '.pdf': 'application/pdf', '.wasm': 'application/wasm',
+  '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.glb': 'model/gltf-binary',
+};
+export const kindOf = (file) => {
+  const ext = extname(file).toLowerCase();
+  return IMAGES[ext] ? 'image' : VIDEOS[ext] ? 'video' : SOUNDS[ext] ? 'audio' : ext === '.pdf' ? 'pdf' : /^\.html?$/.test(ext) ? 'html' : 'file';
+};
 
 const PREVIEWS = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.pdf': 'application/pdf' };
 
@@ -42,8 +53,9 @@ export class Files {
     const file = this.path(p);
     const info = await stat(file);
     if (!info.isFile()) throw new HttpError(400, 'That is not a regular file.');
-    if (IMAGES[extname(file).toLowerCase()]) return { path: file, kind: 'image', size: info.size };
-    if (extname(file).toLowerCase() === '.pdf') return { path: file, kind: 'pdf', size: info.size };
+    const kind = kindOf(file);
+    // An SVG is a picture, but also text you may want to edit.
+    if (!['html', 'file'].includes(kind) && !file.toLowerCase().endsWith('.svg')) return { path: file, kind, size: info.size };
     if (info.size > MAX_EDIT) return { path: file, kind: 'binary', size: info.size };
     const data = await readFile(file);
     let text;
@@ -52,6 +64,20 @@ export class Files {
     } catch { /* not text */ }
     if (text === undefined || text.includes('\0')) return { path: file, kind: 'binary', size: info.size };
     return { path: file, kind: 'text', html: Boolean(PREVIEWS[extname(file).toLowerCase()]), text, mtime: info.mtimeMs, size: info.size };
+  }
+
+  // Which of these names, as written in a chat, are real files? Tells what each one is.
+  async check(cwd, names) {
+    if (!Array.isArray(names)) throw new HttpError(400, 'Nothing to check.');
+    const base = this.path(cwd), out = {};
+    await Promise.all(names.slice(0, 200).map(async (name) => {
+      if (typeof name !== 'string' || name.length > 1000) return;
+      try {
+        const full = this.path(/^[~/]/.test(name) ? name : join(base, name)), info = await stat(full);
+        if (info.isFile() || info.isDirectory()) out[name] = { path: full, kind: info.isDirectory() ? 'folder' : kindOf(full) };
+      } catch { /* not a file */ }
+    }));
+    return out;
   }
 
   // `mtime` is what the editor loaded. If the file moved on since, don't clobber it.
@@ -150,21 +176,43 @@ export class Files {
     res.end(data);
   }
 
-  async download(p, res, inline) {
+  async download(p, res, inline, req) {
     const file = this.path(p);
     const info = await stat(file);
     if (!info.isFile()) throw new HttpError(400, 'Only files can be downloaded.');
-    const image = inline && IMAGES[extname(file).toLowerCase()];
+    if (inline && MEDIA[extname(file).toLowerCase()]) return sendFile(req, res, file);
     res.writeHead(200, {
-      'Content-Type': image || 'application/octet-stream',
+      'Content-Type': 'application/octet-stream',
       'Content-Length': info.size,
-      'Content-Disposition': `${image ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(basename(file)).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)}`,
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(file)).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)}`,
       'Cache-Control': 'private, no-store',
     });
     // Cap the read at the announced size, in case the file is still growing.
     if (info.size === 0) return res.end();
     await pipeline(createReadStream(file, { end: info.size - 1 }), res);
   }
+}
+
+// Sends a file for viewing. Video players ask for it in pieces.
+export async function sendFile(req, res, file, { web } = {}) {
+  const info = await stat(file);
+  if (!info.isFile()) throw new HttpError(404, 'Not found.');
+  const type = (web ? WEB : MEDIA)[extname(file).toLowerCase()] ?? 'application/octet-stream';
+  const headers = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': web ? 'no-cache' : 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
+  // An SVG opened by itself could run scripts. This stops it.
+  if (!web) headers['Content-Security-Policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'";
+  let start = 0, end = info.size - 1, status = 200;
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');
+  if (range && (range[1] || range[2])) {
+    start = range[1] ? Number(range[1]) : Math.max(0, info.size - Number(range[2]));
+    if (range[1] && range[2]) end = Math.min(end, Number(range[2]));
+    if (start > end) { res.writeHead(416, { 'Content-Range': `bytes */${info.size}` }); return res.end(); }
+    status = 206;
+    headers['Content-Range'] = `bytes ${start}-${end}/${info.size}`;
+  }
+  res.writeHead(status, { ...headers, 'Content-Length': info.size ? end - start + 1 : 0 });
+  if (!info.size || req.method === 'HEAD') return res.end();
+  await pipeline(createReadStream(file, { start, end }), res).catch((err) => { if (err.code !== 'ERR_STREAM_PREMATURE_CLOSE') throw err; });
 }
 
 async function relocate(from, to) {

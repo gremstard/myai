@@ -76,6 +76,7 @@ sudo systemctl restart avahi-daemon || echo "Could not start avahi, so $NAME may
 
 if command -v ufw >/dev/null && sudo ufw status | grep -q '^Status: active'; then
   sudo ufw allow 80,443/tcp >/dev/null
+  sudo ufw allow 8401:8408/tcp >/dev/null  # websites Claude builds, shown inside MyAI
 fi
 
 if [[ $ALLOW_SLEEP -eq 0 ]]; then

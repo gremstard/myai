@@ -10,25 +10,88 @@ Your own private web page for Claude, running on your PC. Open `https://myai.loc
 - **Screen**: see the PC's desktop and control it with your mouse, keyboard or finger.
 - **System**: processor, memory, disk and graphics use, plus fan speed, lights and a night mode.
 
-Setting up a PC from nothing? Start with [docs/ubuntu.md](docs/ubuntu.md).
+Still need to put Xubuntu on the PC? Start with [docs/ubuntu.md](docs/ubuntu.md). Already have it? Go to [Set it up](#set-it-up-step-by-step).
 
-## Install
+## Set it up, step by step
 
-On Xubuntu 26.04, as your normal user:
+This starts from a freshly installed Xubuntu 26.04 and needs nobody's help. Everything happens on the PC until step 4.
+
+### 1. Update the PC and check the graphics card
+
+Sign in to the desktop, connect to the internet, and press **Ctrl+Alt+T** for a terminal. Run these one at a time:
 
 ```bash
-sudo apt install -y git gh
-gh auth login
-gh repo clone gremstard/myai
-cd myai
-./install.sh
+sudo apt update && sudo apt full-upgrade -y
+sudo apt install -y git openssh-server
+nvidia-smi
 ```
 
-It asks you to choose two passwords. Then sign Claude in once: run `claude` and follow the steps.
+It asks for the password you chose while installing Xubuntu. Nothing shows while you type it.
 
-To update later: `cd myai && git pull && ./install.sh`. To remove: `./uninstall.sh`.
+`nvidia-smi` should show your card. If it doesn't, run `sudo ubuntu-drivers install`. Then restart the PC with `sudo reboot`. If a blue **MOK** screen appears, choose **Enroll MOK** and type the Secure Boot password you made up. No NVIDIA card? Skip this part.
 
-The installer turns off sleep so you can always reach the PC. To keep sleep on, use `./install.sh --allow-sleep`.
+### 2. Install MyAI
+
+```bash
+git clone https://github.com/gremstard/myai.git ~/myai
+cd ~/myai
+./install.sh --auto-login
+```
+
+Run it as your normal user, without `sudo` in front. It can take several minutes.
+
+`--auto-login` opens the desktop by itself after a restart, so you can always control the screen from another device. Anyone standing at the PC can then use it too. Leave it out if you don't want that.
+
+### 3. Choose two passwords
+
+The installer asks for them near the end:
+
+- **Your password** opens MyAI, and gives full control of the PC. Make it a strong one.
+- **The Claude password** is only for a Claude on another device. Make it different from yours.
+
+It's finished when it says **Done. Open https://myai.local**.
+
+### 4. Open it from another device
+
+On a computer or phone on the same Wi-Fi or network, open **https://myai.local**. Type the `https://` too. The browser warns about the certificate the first time, which is expected: continue past it, or [remove the warning for good](#the-certificate-warning). Sign in with your password.
+
+### 5. Sign in to Claude
+
+The PC may not have a web browser, so do this from the other device:
+
+1. In MyAI, open the **Terminal** tab and run `claude`.
+2. Choose to sign in with your Claude account. It shows a web address.
+3. Open that address in your browser, sign in and approve.
+4. If you get a code, paste it into the terminal and press Enter.
+5. Type `/exit` when you're done.
+
+Now open **Chats**, press **New chat**, and say hello. If Claude answers, everything works.
+
+### 6. Check the rest
+
+- **Screen** shows the PC's desktop. If it doesn't, restart the PC once.
+- **System** shows temperatures, fans and lights. Try **Force on** first and listen, then set **Night mode**.
+- Restart the PC and open `https://myai.local` again. It should come back by itself.
+
+### If something doesn't work
+
+| Problem | Try |
+|---|---|
+| `myai.local` isn't found | Use the same network, not a guest Wi-Fi. Run `hostname -I` on the PC and open `https://` plus the first address |
+| The page doesn't load at all | On the PC: `systemctl status myai`, then `journalctl -u myai -n 50` |
+| The installer stopped with an error | Read its last lines, fix that, and run `./install.sh` again. Running it twice is safe |
+| Claude doesn't answer | Repeat step 5. Your plan's limit may also be used up |
+| No fans are listed | `sudo modprobe nct6775 && sudo systemctl restart myai-hw`. If that helps, make it permanent: `echo nct6775 \| sudo tee /etc/modules-load.d/myai-fans.conf` |
+| You forgot a MyAI password | On the PC: `myai set-password user` |
+| You need a browser on the PC | `sudo snap install firefox` |
+
+You can also reach the PC without its screen: `ssh USERNAME@myai.local`, with your Xubuntu username and password.
+
+### Update or remove
+
+To update: `cd ~/myai && git pull && ./install.sh`. To remove: `./uninstall.sh`.
+
+The installer turns off sleep so you can always reach the PC. To keep sleep on, add `--allow-sleep`.
 
 ## Working on a project
 

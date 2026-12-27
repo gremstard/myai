@@ -41,7 +41,7 @@ Then restart. If Secure Boot is on, the installer may ask for a one-time passwor
 
 ## 5. Install MyAI
 
-Follow [Install in the README](../README.md#install).
+Follow [Set it up, step by step](../README.md#set-it-up-step-by-step) in the README.
 
 ## If something goes wrong
 

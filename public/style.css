@@ -52,7 +52,7 @@ main > section { flex: 1; min-height: 0; display: flex; flex-direction: column; 
 #offline { margin: 0; padding: 6px 16px; background: var(--bad-soft); color: var(--bad); }
 .bar { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
 #chat-title::after { content: ' ✎'; color: var(--dim); font-weight: 400; } #chat-title:disabled::after, #chat-title:empty::after { content: none; }
-#chats li { position: relative; } #chats .rename { display: none; position: absolute; right: 4px; top: 50%; transform: translateY(-50%); background: var(--side); }
+#chats li { position: relative; } #chats .rename { display: none; width: auto; padding: 2px 8px; position: absolute; right: 4px; top: 50%; transform: translateY(-50%); background: var(--side); }
 @media (hover: hover) { #chats li:hover .rename, #chats .rename:focus-visible { display: block; } }
 #update pre { font: .82rem/1.5 var(--mono); max-height: 260px; overflow: auto; white-space: pre-wrap; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
 .request input[type=password] { flex: 1; min-width: 160px; }

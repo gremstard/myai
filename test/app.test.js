@@ -6,6 +6,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { after, before, test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { Admin } from '../server/admin.js';
 import { createApp } from '../server/app.js';
 
@@ -485,6 +486,20 @@ test('sites are shown on their own port, without the sign-in', async () => {
   assert.deepEqual(await get(still.path), [200, '<h1>hi</h1>']);
   assert.deepEqual(await get('/css/a.css'), [200, 'a{}']);
   for (const bad of ['/.env', '/link.txt', '/%2e%2e%2foutside.txt', '/..%2foutside.txt']) assert.equal((await get(bad))[0], 404, bad);
+});
+
+test('the page is compressed, and not sent again when nothing changed', async () => {
+  const get = (path, headers) => new Promise((ok, no) => {
+    http.get(base + path, { headers }, (res) => { const parts = []; res.on('data', (d) => parts.push(d)).on('end', () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) })); }).on('error', no);
+  });
+  const real = readFileSync(new URL('../public/app.js', import.meta.url));
+  const plain = await get('/app.js', {}), small = await get('/app.js', { 'Accept-Encoding': 'gzip, br' });
+  assert.ok(plain.body.equals(real) && !plain.headers['content-encoding']);
+  assert.ok(small.body.length < real.length / 2 && gunzipSync(small.body).equals(real));
+  const again = await get('/app.js', { 'If-None-Match': small.headers.etag, 'Accept-Encoding': 'gzip' });
+  assert.deepEqual([again.status, again.body.length], [304, 0]);
+  assert.equal((await get('/app.js', { 'If-None-Match': 'W/"old"' })).status, 200);
+  assert.match((await get('/', {})).headers['content-security-policy'], /frame-src 'self' http/);
 });
 
 test('chats survive a restart', () => {

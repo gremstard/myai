@@ -1,9 +1,12 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { readFile, stat, statfs } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { Admin } from './admin.js';
 import { Auth } from './auth.js';
 import { Bridge } from './bridge.js';
@@ -37,6 +40,17 @@ const SECURITY = {
 };
 const COOKIE = 'myai';
 const FS_ERRORS = { ENOENT: [404, 'That file or folder doesn\'t exist.'], EACCES: [403, 'You don\'t have permission for that.'], EPERM: [403, 'You don\'t have permission for that.'], ENOTDIR: [400, 'That is not a folder.'], EISDIR: [400, 'That is a folder.'], ENOSPC: [507, 'The disk is full.'], EROFS: [403, 'That disk is read-only.'] };
+
+// The site's own files, compressed once and kept until they change.
+const kept = new Map();
+async function packed(file) {
+  const { mtimeMs, size } = await stat(file), had = kept.get(file);
+  if (had?.mtimeMs === mtimeMs && had.size === size) return had;
+  const data = await readFile(file);
+  const made = { mtimeMs, size, data, small: await promisify(gzip)(data), tag: `W/"${createHash('sha256').update(data).digest('base64url').slice(0, 22)}"` };
+  kept.set(file, made);
+  return made;
+}
 
 export function createApp({ dataDir, home = os.homedir(), workspace = join(home, 'myai-workspace'), query, secure = true, tls, sitePorts = [0, 0, 0], ownPorts = [], admin = new Admin(), capture }) {
   mkdirSync(workspace, { recursive: true });
@@ -326,11 +340,15 @@ export function createApp({ dataDir, home = os.homedir(), workspace = join(home,
       : novnc ? join(ROOT, 'node_modules/@novnc/novnc', novnc)
         : VENDOR[page] && join(ROOT, 'node_modules', VENDOR[page]);
     if (!file) throw new HttpError(404, 'Not found.');
-    const data = await readFile(file);
+    const { data, small, tag } = await packed(file);
     const name = /^[\w.-]+/.exec(req.headers.host ?? '')?.[0];
     if (page === '/index.html' && name) res.setHeader('Content-Security-Policy', SECURITY['Content-Security-Policy'].replace("frame-src 'self'", `frame-src 'self' ${secure ? 'https' : 'http'}://${name}:*`));
-    res.writeHead(200, { 'Content-Type': TYPES[extname(file)], 'Content-Length': data.length, 'Cache-Control': 'no-cache' });
-    res.end(req.method === 'HEAD' ? undefined : data);
+    // The browser keeps its copy, and only asks whether it is still the newest.
+    const headers = { ETag: tag, 'Cache-Control': 'no-cache', Vary: 'Accept-Encoding' };
+    if (req.headers['if-none-match'] === tag) return res.writeHead(304, headers).end();
+    const zip = /\bgzip\b/.test(req.headers['accept-encoding'] ?? '') && small.length < data.length, body = zip ? small : data;
+    res.writeHead(200, { ...headers, 'Content-Type': TYPES[extname(file)], 'Content-Length': body.length, ...(zip && { 'Content-Encoding': 'gzip' }) });
+    return res.end(req.method === 'HEAD' ? undefined : body);
   }
 
   return {
